@@ -40,6 +40,7 @@ interface NoteDraft {
 interface UiState {
   snapshot: BoardSnapshot | null
   loading: boolean
+  refreshing: boolean
   error: string | null
   search: string
   filter: QuickFilter
@@ -59,6 +60,7 @@ interface UiState {
   deleteModalKey: string | null
   deletingMissionKey: string | null
   hasPendingUpdate: boolean
+  pendingUpdateSummary: string | null
   expandedGitWtId: string | null
   gitDetailByWt: Record<string, WorktreeGitDetail>
   gitDetailLoadingWtId: string | null
@@ -114,6 +116,7 @@ const initialPrefs = loadSavedPrefs()
 const state: UiState = {
   snapshot: null,
   loading: true,
+  refreshing: false,
   error: null,
   search: '',
   filter: initialPrefs.filter,
@@ -133,6 +136,7 @@ const state: UiState = {
   deleteModalKey: null,
   deletingMissionKey: null,
   hasPendingUpdate: false,
+  pendingUpdateSummary: null,
   expandedGitWtId: null,
   gitDetailByWt: {},
   gitDetailLoadingWtId: null,
@@ -313,12 +317,156 @@ function isAnyModalOpen(): boolean {
   )
 }
 
-function isUserEditingOrModalOpen(): boolean {
-  if (isAnyModalOpen()) return true
-  const active = document.activeElement
-  if (!active) return false
-  const tag = active.tagName
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+function missionVisibleSignature(m: MissionCard): string {
+  return JSON.stringify([
+    m.key,
+    m.title,
+    m.column,
+    m.issueStatus,
+    m.isZombie ? 1 : 0,
+    m.jiraClosedWorkPending ? 1 : 0,
+    m.shippedMarked ? 1 : 0,
+    m.allWorktreesMerged ? 1 : 0,
+    m.hasDirtyWorktree ? 1 : 0,
+    m.hasLocalNote ? 1 : 0,
+    m.docUrl,
+    m.notes,
+    m.promptBlocks.map((p) => `${p.id}:${p.title ?? ''}:${p.content}`),
+    m.handoff
+      ? [m.handoff.summary, m.handoff.blockedBy, m.handoff.mocked, m.handoff.nextStep]
+      : null,
+    m.worktrees.length,
+    m.openAgentCount,
+    m.activeAgentCount,
+    m.waitingAgentCount,
+    m.unreadDoneAgentCount,
+    m.openDoneAgentCount,
+    m.mainSessionCount,
+    m.agents
+      .filter((a) => a.kind !== 'history')
+      .map((a) => `${a.sessionId}:${a.kind}:${a.state}`)
+      .sort(),
+    m.worktrees
+      .map((w) => [
+        w.id,
+        w.branch,
+        w.workspaceStatus,
+        w.gitState?.dirtyCount ?? -1,
+        w.gitState?.unpushedCount ?? -1,
+        w.gitState?.mergedToMainRef ?? '',
+        w.gitState?.mergedToDevelop ? 1 : 0,
+        (w.plainTerminals ?? []).length,
+        (w.plainTerminals ?? []).map((pt) => pt.handle).sort()
+      ])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+  ])
+}
+
+function boardVisibleSignature(snap: BoardSnapshot): string {
+  return JSON.stringify({
+    locale: snap.locale,
+    stats: snap.stats,
+    defaultAgent: snap.defaultAgent,
+    availableAgents: snap.availableAgents,
+    jiraEnabled: snap.diagnostics.jiraEnabled,
+    jiraConnected: snap.diagnostics.jiraConnected,
+    jiraIssueCount: snap.diagnostics.jiraIssueCount,
+    localNoteCount: snap.diagnostics.localNoteCount,
+    hasFolderWorkspace: snap.diagnostics.hasFolderWorkspace,
+    missions: snap.missions
+      .slice()
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .map((m) => missionVisibleSignature(m))
+  })
+}
+
+function summarizeManualRefreshChanges(
+  prev: BoardSnapshot,
+  next: BoardSnapshot,
+  locale: UiLocale
+): string | null {
+  const prevByKey = new Map<string, string>()
+  for (const m of prev.missions) {
+    prevByKey.set(m.key, missionVisibleSignature(m))
+  }
+  const nextByKey = new Map<string, string>()
+  const changedKeys: string[] = []
+  for (const m of next.missions) {
+    const sig = missionVisibleSignature(m)
+    nextByKey.set(m.key, sig)
+    if (prevByKey.get(m.key) !== sig) {
+      changedKeys.push(m.key)
+    }
+  }
+  for (const m of prev.missions) {
+    if (!nextByKey.has(m.key)) {
+      changedKeys.push(m.key)
+    }
+  }
+
+  if (changedKeys.length > 0) {
+    const sep = pickText(locale, '、', ', ')
+    const shown = changedKeys.slice(0, 3).join(sep)
+    const more =
+      changedKeys.length > 3
+        ? t(locale, 'refresh.moreSuffix', { count: changedKeys.length - 3 })
+        : ''
+    const keysText = `${shown}${more}`
+    return changedKeys.length === 1
+      ? t(locale, 'refresh.changeSingle', { keys: keysText })
+      : t(locale, 'refresh.changeMulti', { count: changedKeys.length, keys: keysText })
+  }
+
+  const deltas: string[] = []
+  if (prev.diagnostics.jiraConnected !== next.diagnostics.jiraConnected) {
+    deltas.push(
+      next.diagnostics.jiraConnected
+        ? t(locale, 'refresh.jiraConnected')
+        : t(locale, 'refresh.jiraDisconnected')
+    )
+  }
+  const jiraDelta = next.diagnostics.jiraIssueCount - prev.diagnostics.jiraIssueCount
+  if (jiraDelta !== 0) {
+    deltas.push(
+      t(locale, 'refresh.deltaJira', { delta: `${jiraDelta > 0 ? '+' : ''}${jiraDelta}` })
+    )
+  }
+  const wtDelta = next.stats.totalWorktrees - prev.stats.totalWorktrees
+  if (wtDelta !== 0) {
+    deltas.push(
+      t(locale, 'refresh.deltaWorktrees', { delta: `${wtDelta > 0 ? '+' : ''}${wtDelta}` })
+    )
+  }
+  if (deltas.length > 0) {
+    return deltas.join(' · ')
+  }
+
+  if (boardVisibleSignature(prev) !== boardVisibleSignature(next)) {
+    return t(locale, 'refresh.boardSettings')
+  }
+
+  return null
+}
+
+function flushPendingUpdateIfReady(): void {
+  if (state.hasPendingUpdate && !state.draggingCardKey && !isAnyModalOpen()) {
+    void loadSnapshot(false, true)
+  }
+}
+
+function closeAllModals(): void {
+  state.showConventionsModal = false
+  state.conventionsDraft = null
+  state.showNewMissionModal = false
+  state.showHelpModal = false
+  state.deleteModalKey = null
+  renderModal()
+  flushPendingUpdateIfReady()
+}
+
+function triggerManualRefresh(): void {
+  if (state.refreshing) return
+  void loadSnapshot(true, false, { manualFeedback: true })
 }
 
 function isDrawerFormActive(): boolean {
@@ -447,17 +595,30 @@ function focusMissionCard(key: string, options?: { openNewSession?: boolean }): 
   cardEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
 }
 
-async function loadSnapshot(force = false, silent = false): Promise<void> {
+async function loadSnapshot(
+  force = false,
+  silent = false,
+  options?: { manualFeedback?: boolean }
+): Promise<void> {
+  const prevSnap = state.snapshot
   if (!silent) {
     state.loading = !state.snapshot
+    state.refreshing = true
     state.error = null
     renderTopbar()
     renderWarnbar()
   }
+  let nextSnap: BoardSnapshot | null = null
   try {
     const snap = await orca.plugin.request('board.getSnapshot', { force })
-    state.snapshot = snap
+    if (!state.snapshot || snap.generatedAt >= state.snapshot.generatedAt) {
+      state.snapshot = snap
+      nextSnap = snap
+    } else {
+      nextSnap = state.snapshot
+    }
     state.hasPendingUpdate = false
+    state.pendingUpdateSummary = null
     if (snap.focusMissionKey) {
       if (state.selectedKey !== snap.focusMissionKey) {
         state.noteDraft = null
@@ -471,9 +632,19 @@ async function loadSnapshot(force = false, silent = false): Promise<void> {
   } catch (err) {
     if (!silent) {
       state.error = err instanceof Error ? err.message : String(err)
+      if (options?.manualFeedback) {
+        const locale = getLocale()
+        showToast(
+          pickText(locale, `刷新失败：${state.error}`, `Refresh failed: ${state.error}`),
+          'err'
+        )
+      }
     }
   } finally {
     state.loading = false
+    if (!silent) {
+      state.refreshing = false
+    }
     renderTopbar()
     renderWarnbar()
     renderOnboarding()
@@ -486,6 +657,15 @@ async function loadSnapshot(force = false, silent = false): Promise<void> {
         state.noteDraft = createNoteDraftFromCard(selected)
       }
       renderDrawer()
+    }
+    if (options?.manualFeedback && nextSnap) {
+      const locale = nextSnap.locale
+      const summary = prevSnap ? summarizeManualRefreshChanges(prevSnap, nextSnap, locale) : null
+      if (summary) {
+        showToast(t(locale, 'topbar.refreshUpdated', { summary }))
+      } else {
+        showToast(t(locale, 'topbar.refreshUpToDate'))
+      }
     }
   }
 }
@@ -642,6 +822,21 @@ function injectStyles(): void {
       border-color: var(--mb-wait-border);
       color: var(--mb-wait-fg);
       background: var(--mb-wait-bg);
+    }
+    .mb-btn.has-update {
+      border-color: var(--mb-open-border);
+      background: var(--mb-open-bg);
+      color: var(--orca-foreground);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .mb-update-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--mb-open-fg);
+      flex-shrink: 0;
     }
     .mb-btn.danger {
       border-color: var(--mb-danger-border);
@@ -2744,10 +2939,10 @@ function mountShell(): void {
           <button class="mb-filter-btn" data-filter="waiting" title="4">${esc(t(locale, 'filter.waiting'))}</button>
         </div>
         <div class="mb-actions">
-          <button class="mb-btn" id="mb-new-mission">${esc(t(locale, 'topbar.newMission'))}</button>
+          <button class="mb-btn primary" id="mb-new-mission">${esc(t(locale, 'topbar.newMission'))}</button>
           <button class="mb-btn" id="mb-open-conv">${esc(t(locale, 'topbar.conventions'))}</button>
           <button class="mb-btn icon" id="mb-open-help" title="${esc(t(locale, 'topbar.help'))}" aria-label="${esc(t(locale, 'topbar.help'))}">?</button>
-          <button class="mb-btn primary" id="mb-refresh" title="r">${esc(t(locale, 'topbar.refresh'))}</button>
+          <button class="mb-btn" id="mb-refresh" title="${esc(t(locale, 'topbar.refreshShortcutTooltip'))}">${esc(t(locale, 'topbar.refresh'))}</button>
         </div>
       </header>
       <div id="mb-warnbar-host"></div>
@@ -2845,15 +3040,26 @@ function renderTopbar(): void {
 
   const refreshBtn = document.getElementById('mb-refresh') as HTMLButtonElement | null
   if (refreshBtn) {
-    refreshBtn.disabled = state.loading
-    refreshBtn.title = pickText(locale, '快捷键 r', 'Shortcut r')
-    refreshBtn.textContent = state.hasPendingUpdate
-      ? t(locale, 'topbar.pendingUpdate')
-      : state.loading
-        ? t(locale, 'topbar.refreshing')
-        : t(locale, 'topbar.refresh')
-    refreshBtn.classList.toggle('warn', state.hasPendingUpdate)
-    refreshBtn.classList.toggle('primary', !state.hasPendingUpdate)
+    const isBusy = state.loading || state.refreshing
+    refreshBtn.disabled = isBusy
+    refreshBtn.classList.remove('primary', 'warn')
+    refreshBtn.classList.toggle('has-update', state.hasPendingUpdate && !isBusy)
+
+    if (isBusy) {
+      refreshBtn.textContent = t(locale, 'topbar.refreshing')
+      refreshBtn.title = t(locale, 'topbar.refreshing')
+    } else if (state.hasPendingUpdate) {
+      refreshBtn.innerHTML = `<span class="mb-update-dot" aria-hidden="true"></span><span>${esc(t(locale, 'topbar.refresh'))}</span>`
+      refreshBtn.title = state.pendingUpdateSummary
+        ? t(locale, 'topbar.pendingUpdateWithSummary', { summary: state.pendingUpdateSummary })
+        : `${t(locale, 'topbar.pendingUpdate')} (${t(locale, 'topbar.refreshShortcutTooltip')})`
+    } else {
+      refreshBtn.textContent = t(locale, 'topbar.refresh')
+      const clock = snap?.generatedAt ? formatClockTime(snap.generatedAt) : ''
+      refreshBtn.title = clock
+        ? t(locale, 'topbar.refreshTooltip', { time: clock })
+        : t(locale, 'topbar.refreshShortcutTooltip')
+    }
   }
 }
 
@@ -3232,6 +3438,7 @@ function bindDelegatedEvents(): void {
     state.draggingCardKey = null
     document.querySelectorAll('.mb-card.dragging').forEach((el) => el.classList.remove('dragging'))
     document.querySelectorAll('.mb-col.drag-over').forEach((el) => el.classList.remove('drag-over'))
+    flushPendingUpdateIfReady()
   })
 
   root.addEventListener('dragover', (e) => {
@@ -3263,7 +3470,16 @@ function bindDelegatedEvents(): void {
     const missionKey = state.draggingCardKey || e.dataTransfer?.getData('text/plain') || ''
     state.draggingCardKey = null
     if (missionKey && targetCol) {
-      moveCardToColumn(missionKey, targetCol)
+      const card = state.snapshot?.missions.find((m) => m.key === missionKey)
+      if (card && card.column !== targetCol) {
+        state.hasPendingUpdate = false
+        state.pendingUpdateSummary = null
+        moveCardToColumn(missionKey, targetCol)
+      } else {
+        flushPendingUpdateIfReady()
+      }
+    } else {
+      flushPendingUpdateIfReady()
     }
   })
 
@@ -3310,7 +3526,7 @@ function bindDelegatedEvents(): void {
     }
 
     if (target.closest('#mb-refresh')) {
-      void loadSnapshot(true)
+      triggerManualRefresh()
       return
     }
 
@@ -3819,12 +4035,7 @@ function bindDelegatedEvents(): void {
       target.id === 'mb-modal-bg'
     ) {
       if (state.deletingMissionKey) return
-      state.showConventionsModal = false
-      state.conventionsDraft = null
-      state.showNewMissionModal = false
-      state.showHelpModal = false
-      state.deleteModalKey = null
-      renderModal()
+      closeAllModals()
       return
     }
 
@@ -4227,10 +4438,15 @@ async function boot(): Promise<void> {
       if (payload?.generatedAt && payload.generatedAt <= currentTs) {
         return
       }
-      // Never interrupt active form typing/modal or dirty drawer draft during background updates
-      if (isUserEditingOrModalOpen() || isDrawerFormActive()) {
-        if (!state.hasPendingUpdate) {
-          state.hasPendingUpdate = true
+      // Only defer sync during active drag-and-drop or while a modal dialog is open;
+      // topbar search focus & open drawer stay intact while #mb-board updates silently.
+      if (state.draggingCardKey || isAnyModalOpen()) {
+        const incomingSummary = payload?.changeSummary?.trim() || null
+        const nextSummary = incomingSummary ?? state.pendingUpdateSummary
+        const changed = !state.hasPendingUpdate || state.pendingUpdateSummary !== nextSummary
+        state.hasPendingUpdate = true
+        state.pendingUpdateSummary = nextSummary
+        if (changed) {
           renderTopbar()
         }
         return
@@ -4282,12 +4498,7 @@ async function boot(): Promise<void> {
     if (e.key === 'Escape') {
       if (state.deletingMissionKey) return
       if (isAnyModalOpen()) {
-        state.showConventionsModal = false
-        state.conventionsDraft = null
-        state.showNewMissionModal = false
-        state.showHelpModal = false
-        state.deleteModalKey = null
-        renderModal()
+        closeAllModals()
       } else if (active?.id === 'mb-search' && state.search) {
         state.search = ''
         ;(active as HTMLInputElement).value = ''
@@ -4308,7 +4519,7 @@ async function boot(): Promise<void> {
 
     if (e.key === 'r') {
       e.preventDefault()
-      void loadSnapshot(true)
+      triggerManualRefresh()
     } else if (e.key === '1' || e.key === '2' || e.key === '3' || e.key === '4') {
       const map: Record<string, QuickFilter> = {
         '1': 'all',

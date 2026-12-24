@@ -31,8 +31,9 @@ import {
   scanMissionNotes,
   toSafeNoteFileName
 } from './notes'
+import { MESSAGES } from './i18n'
 import { buildNewSessionContextPrompt, buildPromptPreview } from './prompts'
-import type { JiraIssueSummary, MissionNote, MissionWorktree } from './protocol'
+import type { BoardSnapshot, JiraIssueSummary, MissionNote, MissionWorktree } from './protocol'
 import * as main from './worker'
 
 function makeJiraIssue(overrides: Partial<JiraIssueSummary> & { key: string }): JiraIssueSummary {
@@ -2196,6 +2197,736 @@ console.log(JSON.stringify({ ok: true, result: {} }))
     else process.env.ORCA_CLI_COMMAND = prevCliCmd
     if (prevHome === undefined) delete process.env.HOME
     else process.env.HOME = prevHome
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('parseAppleLanguages, detectSystemLocale, and resolveEffectiveLocale handle macOS/Linux/Windows auto locale detection and precedence', async () => {
+  // 1) parseAppleLanguages: quoted, multi-entry, unquoted, whitespace, empty/garbage
+  assert.equal(main.parseAppleLanguages('(\n    "zh-Hans-CN"\n)'), 'zh-Hans-CN')
+  assert.equal(
+    main.parseAppleLanguages('(\n    "zh-Hans-CN",\n    "en-CN"\n)'),
+    'zh-Hans-CN'
+  )
+  assert.equal(
+    main.parseAppleLanguages('(\n    "en-US",\n    "zh-Hans-CN"\n)'),
+    'en-US'
+  )
+  assert.equal(main.parseAppleLanguages('(\n    en\n)'), 'en')
+  assert.equal(main.parseAppleLanguages('(  en-US , zh-Hans-CN )'), 'en-US')
+  assert.equal(main.parseAppleLanguages('(\n    "",\n    "zh-Hant-TW"\n)'), 'zh-Hant-TW')
+  assert.equal(main.parseAppleLanguages(''), null)
+  assert.equal(main.parseAppleLanguages('   \n  '), null)
+  assert.equal(main.parseAppleLanguages('(\n)'), null)
+  assert.equal(main.parseAppleLanguages('()'), null)
+  assert.equal(main.parseAppleLanguages('not a plist at all'), null)
+  assert.equal(main.parseAppleLanguages('(garbage value)'), null)
+  assert.equal(main.parseAppleLanguages('(12345)'), null)
+
+  // 2) detectSystemLocale across darwin, linux, and win32
+  const darwinCalls: string[] = []
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'darwin',
+      readMacDefault: async (key) => {
+        darwinCalls.push(key)
+        return key === 'AppleLanguages' ? '(\n    "zh-Hans-CN",\n    "en-US"\n)\n' : 'en_US\n'
+      }
+    }),
+    'zh-Hans-CN'
+  )
+  assert.deepEqual(darwinCalls, ['AppleLanguages'])
+
+  // darwin fallback to AppleLocale when AppleLanguages is empty/fails
+  const fallbackCalls: string[] = []
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'darwin',
+      readMacDefault: async (key) => {
+        fallbackCalls.push(key)
+        return key === 'AppleLanguages' ? null : 'zh_CN\n'
+      }
+    }),
+    'zh-CN'
+  )
+  assert.deepEqual(fallbackCalls, ['AppleLanguages', 'AppleLocale'])
+
+  // darwin returns undefined when both defaults calls fail
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'darwin',
+      readMacDefault: async () => null
+    }),
+    undefined
+  )
+
+  // linux: LC_ALL > LC_MESSAGES > LANG, ignoring C / POSIX
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'linux',
+      env: { LC_ALL: 'zh_CN.UTF-8', LANG: 'en_US.UTF-8' }
+    }),
+    'zh-CN'
+  )
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'linux',
+      env: { LC_MESSAGES: 'zh_TW.UTF-8', LANG: 'en_US.UTF-8' }
+    }),
+    'zh-TW'
+  )
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'linux',
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    'en-US'
+  )
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'linux',
+      env: { LANG: 'C' }
+    }),
+    undefined
+  )
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'linux',
+      env: { LANG: 'POSIX' }
+    }),
+    undefined
+  )
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'linux',
+      env: { LANG: 'C.UTF-8' }
+    }),
+    undefined
+  )
+
+  // win32: returns undefined (Intl handles Win32 user locale natively) without spawning defaults
+  let winReaderCalled = false
+  assert.equal(
+    await main.detectSystemLocale({
+      platform: 'win32',
+      readMacDefault: async () => {
+        winReaderCalled = true
+        return '("zh-Hans-CN")'
+      }
+    }),
+    undefined
+  )
+  assert.equal(winReaderCalled, false)
+
+  // 3) resolveEffectiveLocale precedence: explicit en/zh beats OS locale with 0 subprocess calls
+  let explicitSubprocessCalls = 0
+  const macChineseDeps: main.DetectSystemLocaleDeps = {
+    platform: 'darwin',
+    readMacDefault: async (key) => {
+      explicitSubprocessCalls += 1
+      return key === 'AppleLanguages' ? '(\n    "zh-Hans-CN"\n)' : 'zh_CN'
+    }
+  }
+  const macEnglishDeps: main.DetectSystemLocaleDeps = {
+    platform: 'darwin',
+    readMacDefault: async (key) => {
+      explicitSubprocessCalls += 1
+      return key === 'AppleLanguages' ? '(\n    "en-US"\n)' : 'en_US'
+    }
+  }
+
+  assert.equal(await main.resolveEffectiveLocale('en', macChineseDeps), 'en')
+  assert.equal(await main.resolveEffectiveLocale('zh', macEnglishDeps), 'zh')
+  assert.equal(explicitSubprocessCalls, 0)
+
+  // 'auto' and omitted setting use detected macOS locale
+  assert.equal(await main.resolveEffectiveLocale('auto', macChineseDeps), 'zh')
+  assert.equal(await main.resolveEffectiveLocale(undefined, macChineseDeps), 'zh')
+  assert.equal(await main.resolveEffectiveLocale('auto', macEnglishDeps), 'en')
+
+  // 'auto' on macOS falls back to AppleLocale when AppleLanguages fails
+  assert.equal(
+    await main.resolveEffectiveLocale('auto', {
+      platform: 'darwin',
+      readMacDefault: async (key) => (key === 'AppleLocale' ? 'zh_CN\n' : null)
+    }),
+    'zh'
+  )
+  assert.equal(
+    await main.resolveEffectiveLocale('auto', {
+      platform: 'darwin',
+      readMacDefault: async (key) => (key === 'AppleLocale' ? 'en_US\n' : null)
+    }),
+    'en'
+  )
+
+  // 'auto' on linux uses env locale
+  assert.equal(
+    await main.resolveEffectiveLocale('auto', {
+      platform: 'linux',
+      env: { LANG: 'zh_CN.UTF-8' }
+    }),
+    'zh'
+  )
+  assert.equal(
+    await main.resolveEffectiveLocale('auto', {
+      platform: 'linux',
+      env: { LANG: 'en_US.UTF-8' }
+    }),
+    'en'
+  )
+
+  // 4) Cache reset smoke check + live mountWorker('auto') consistency
+  main.clearSystemLocaleCache()
+  const expectedAutoLocale = await main.resolveEffectiveLocale('auto')
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-auto-locale-worker-'))
+  const fakeCli = path.join(tmpDir, 'fake-orca.mjs')
+  const prevCliCmd = process.env.ORCA_CLI_COMMAND
+  await fs.writeFile(
+    fakeCli,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args[0] === 'agent' && args[1] === 'installed') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [{ id: 'claude', default: true }] } }))
+  process.exit(0)
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { terminals: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'orchestration' && args[1] === 'run-list') {
+  console.log(JSON.stringify({ ok: true, result: { runs: [] } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ ok: true, result: {} }))
+`,
+    { mode: 0o755 }
+  )
+  process.env.ORCA_CLI_COMMAND = fakeCli
+  try {
+    const host = mockHost({
+      settings: {
+        language: 'auto',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir: path.join(tmpDir, 'notes'),
+        boardWorkspaceName: '',
+        defaultAgent: '',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const snap = await worker.request('board.getSnapshot', { force: true })
+    assert.equal(snap.locale, expectedAutoLocale)
+    await worker.deactivate()
+  } finally {
+    if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('i18n EN and ZH dictionaries maintain 1:1 key parity with zero CJK in EN', () => {
+  const enKeys = Object.keys(MESSAGES.en).sort()
+  const zhKeys = Object.keys(MESSAGES.zh).sort()
+  assert.deepEqual(enKeys, zhKeys)
+  const cjkRe = /[\u4e00-\u9fff]/
+  for (const key of enKeys) {
+    const val = MESSAGES.en[key as keyof typeof MESSAGES.en]
+    assert.equal(cjkRe.test(val), false, `EN i18n key "${key}" contains CJK: ${val}`)
+  }
+})
+
+test('buildBoardFingerprint ignores noisy shell title and timestamp churn while summarizeBoardChanges reports real updates', () => {
+  const makeSnap = (overrides?: Partial<BoardSnapshot>): BoardSnapshot => ({
+    generatedAt: 1000,
+    locale: 'en',
+    defaultAgent: 'claude',
+    availableAgents: ['claude', 'codex'],
+    missions: [
+      {
+        key: 'DEMO-101',
+        title: 'Refresh UX',
+        source: 'jira',
+        column: 'doing',
+        priority: 'P1',
+        jiraUrl: 'https://jira.example.com/browse/DEMO-101',
+        docUrl: '',
+        issueStatus: 'In Progress',
+        issueStatusCategory: 'indeterminate',
+        issueType: 'Story',
+        issueDescription: '',
+        hasLocalNote: false,
+        notes: '',
+        promptBlocks: [],
+        worktrees: [
+          {
+            id: 'r1::/wt/101',
+            repoId: 'r1',
+            repoName: 'web-app',
+            path: '/wt/101',
+            branch: 'feat/DEMO-101',
+            displayName: 'DEMO-101',
+            isMainWorktree: false,
+            workspaceStatus: 'in-progress',
+            comment: '',
+            parentWorktreeId: null,
+            childWorktreeIds: [],
+            jiraKeys: ['DEMO-101'],
+            lastActivityAt: 1000,
+            gitState: {
+              dirtyCount: 0,
+              unpushedCount: 0,
+              mergedToMainRef: null,
+              mergedToDevelop: false,
+              noOwnCommitsBaseRef: null,
+              behindMainCount: 0,
+              hasUpstream: true,
+              checked: true
+            },
+            plainTerminals: [
+              {
+                handle: 'term-1',
+                terminalId: 'pty-1',
+                title: 'zsh',
+                worktreeId: 'r1::/wt/101',
+                repoName: 'web-app',
+                lastOutputAt: 1000
+              }
+            ]
+          }
+        ],
+        agents: [
+          {
+            sessionId: 'sess-1',
+            kind: 'terminal',
+            agent: 'claude',
+            state: 'working',
+            worktreeId: 'r1::/wt/101',
+            repoName: 'web-app',
+            title: 'Working on refresh',
+            lastMessage: 'Step 1',
+            updatedAt: 1000,
+            isMainSession: true,
+            terminalId: 'pty-agent-1',
+            terminalHandle: 'term-agent-1'
+          }
+        ],
+        runs: [],
+        handoff: {
+          summary: 'In progress',
+          blockedBy: '',
+          mocked: '',
+          nextStep: 'Ship it',
+          updatedAt: 1000
+        },
+        isZombie: false,
+        zombieReason: '',
+        jiraClosedWorkPending: false,
+        shippedMarked: false,
+        allWorktreesMerged: false,
+        hasDirtyWorktree: false,
+        activeAgentCount: 1,
+        waitingAgentCount: 0,
+        unreadDoneAgentCount: 0,
+        openDoneAgentCount: 0,
+        openAgentCount: 1,
+        mainSessionCount: 1,
+        latestMainSessionAt: 1000,
+        latestProgress: 'Step 1',
+        updatedAt: 1000
+      }
+    ],
+    repos: [],
+    conventions: [],
+    stats: {
+      totalMissions: 1,
+      todo: 0,
+      doing: 1,
+      waiting: 0,
+      testing: 0,
+      cleanup: 0,
+      activeAgents: 1,
+      waitingAgents: 0,
+      openAgents: 1,
+      totalWorktrees: 1
+    },
+    diagnostics: {
+      orcaCliAvailable: true,
+      jiraEnabled: true,
+      jiraConnected: true,
+      jiraIssueCount: 1,
+      localNoteCount: 0,
+      notesDir: '/notes',
+      hasFolderWorkspace: true,
+      warnings: []
+    },
+    ...overrides
+  })
+
+  const base = makeSnap()
+  const noisy = makeSnap({
+    generatedAt: 9999,
+    missions: [
+      {
+        ...base.missions[0],
+        latestMainSessionAt: 9999,
+        updatedAt: 9999,
+        handoff: {
+          ...base.missions[0].handoff!,
+          updatedAt: 9999
+        },
+        agents: [
+          {
+            ...base.missions[0].agents[0],
+            title: 'Dynamic title churn #2',
+            lastMessage: 'Streaming chunk',
+            updatedAt: 9999
+          }
+        ],
+        worktrees: [
+          {
+            ...base.missions[0].worktrees[0],
+            lastActivityAt: 9999,
+            plainTerminals: [
+              {
+                ...base.missions[0].worktrees[0].plainTerminals![0],
+                title: 'npm run test — ~/repo',
+                lastOutputAt: 9999
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  })
+
+  // Noisy fields must produce identical fingerprint and undefined summary
+  assert.equal(main.buildBoardFingerprint(base), main.buildBoardFingerprint(noisy))
+  assert.equal(main.summarizeBoardChanges(base, noisy, 'en'), undefined)
+
+  // Real agent state change changes fingerprint and produces localized changeSummary
+  const waitingSnap = makeSnap({
+    generatedAt: 2000,
+    missions: [
+      {
+        ...base.missions[0],
+        activeAgentCount: 0,
+        waitingAgentCount: 1,
+        agents: [{ ...base.missions[0].agents[0], state: 'waiting' }]
+      }
+    ],
+    stats: { ...base.stats, activeAgents: 0, waitingAgents: 1 }
+  })
+  assert.notEqual(main.buildBoardFingerprint(base), main.buildBoardFingerprint(waitingSnap))
+  assert.equal(main.summarizeBoardChanges(base, waitingSnap, 'en'), '1 update: DEMO-101')
+  assert.equal(main.summarizeBoardChanges(base, waitingSnap, 'zh'), '1 项变更：DEMO-101')
+
+  // Multiple mission changes (2 and >3) format cleanly in EN and ZH
+  const m2 = { ...base.missions[0], key: 'DEMO-102', column: 'testing' as const }
+  const m3 = { ...base.missions[0], key: 'DEMO-103', column: 'todo' as const }
+  const m4 = { ...base.missions[0], key: 'DEMO-104', column: 'cleanup' as const }
+  const twoChanged = makeSnap({
+    missions: [{ ...base.missions[0], column: 'testing' }, m2]
+  })
+  assert.equal(
+    main.summarizeBoardChanges(base, twoChanged, 'en'),
+    '2 updates: DEMO-101, DEMO-102'
+  )
+  assert.equal(
+    main.summarizeBoardChanges(base, twoChanged, 'zh'),
+    '2 项变更：DEMO-101、DEMO-102'
+  )
+
+  const fourChanged = makeSnap({
+    missions: [{ ...base.missions[0], column: 'testing' }, m2, m3, m4]
+  })
+  assert.equal(
+    main.summarizeBoardChanges(base, fourChanged, 'en'),
+    '4 updates: DEMO-101, DEMO-102, DEMO-103 (+1)'
+  )
+  assert.equal(
+    main.summarizeBoardChanges(base, fourChanged, 'zh'),
+    '4 项变更：DEMO-101、DEMO-102、DEMO-103 等'
+  )
+
+  // Adding a plain terminal handle DOES change fingerprint
+  const addedTerm = makeSnap({
+    missions: [
+      {
+        ...base.missions[0],
+        worktrees: [
+          {
+            ...base.missions[0].worktrees[0],
+            plainTerminals: [
+              ...base.missions[0].worktrees[0].plainTerminals!,
+              {
+                handle: 'term-2',
+                terminalId: 'pty-2',
+                title: 'zsh',
+                worktreeId: 'r1::/wt/101',
+                repoName: 'web-app',
+                lastOutputAt: 2000
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  })
+  assert.notEqual(main.buildBoardFingerprint(base), main.buildBoardFingerprint(addedTerm))
+
+  // Non-mission diagnostics delta
+  const jiraDisconnected = makeSnap({
+    diagnostics: { ...base.diagnostics, jiraConnected: false, jiraIssueCount: 0 }
+  })
+  assert.equal(
+    main.summarizeBoardChanges(base, jiraDisconnected, 'en'),
+    'Jira disconnected · Jira -1'
+  )
+  assert.equal(
+    main.summarizeBoardChanges(base, jiraDisconnected, 'zh'),
+    'Jira 已断开 · Jira -1'
+  )
+})
+
+test('worker ignores shell terminal title churn and broadcasts board.updated with changeSummary on real state transitions', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-refresh-noise-'))
+  const stateFile = path.join(tmpDir, 'cli-state.json')
+  const fakeCli = path.join(tmpDir, 'fake-orca.mjs')
+  const prevCliCmd = process.env.ORCA_CLI_COMMAND
+
+  const writeCliState = async (s: {
+    shellTitle: string
+    agentTitle: string
+    agentState: string
+    agentUpdatedAt: number
+    extraTerminal?: boolean
+  }) => {
+    await fs.writeFile(stateFile, JSON.stringify(s), 'utf8')
+  }
+
+  await writeCliState({
+    shellTitle: 'zsh',
+    agentTitle: 'Session Turn 1',
+    agentState: 'working',
+    agentUpdatedAt: 1700000001000
+  })
+
+  await fs.writeFile(
+    fakeCli,
+    `#!/usr/bin/env node
+import * as fs from 'node:fs'
+const args = process.argv.slice(2)
+const st = JSON.parse(fs.readFileSync(${JSON.stringify(stateFile)}, 'utf8'))
+if (args[0] === 'agent' && args[1] === 'installed') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [{ id: 'claude', default: true }] } }))
+  process.exit(0)
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      worktrees: [
+        {
+          id: 'repo-1::/tmp/ws/demo-901',
+          repoId: 'repo-1',
+          projectId: 'git:team/web-app',
+          path: '/tmp/ws/demo-901',
+          branch: 'refs/heads/feat/DEMO-901',
+          displayName: 'DEMO-901',
+          workspaceStatus: 'in-progress',
+          lastActivityAt: st.agentUpdatedAt,
+          linkedWorkItem: { jiraIdentifier: 'DEMO-901' },
+          git: { isMainWorktree: false, branch: 'refs/heads/feat/DEMO-901' }
+        }
+      ]
+    }
+  }))
+  process.exit(0)
+}
+if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({
+    ok: true,
+    result: {
+      agents: [
+        {
+          orcaSessionId: 'sess-901',
+          kind: 'terminal',
+          agent: 'claude',
+          state: st.agentState,
+          worktreeId: 'repo-1::/tmp/ws/demo-901',
+          repo: 'web-app',
+          paneKey: 'tab-1:leaf-1',
+          title: st.agentTitle,
+          updatedAt: st.agentUpdatedAt
+        }
+      ]
+    }
+  }))
+  process.exit(0)
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  const terminals = [
+    {
+      handle: 'term_shell_1',
+      ptyId: 'pty_shell_1',
+      worktreeId: 'repo-1::/tmp/ws/demo-901',
+      worktreePath: '/tmp/ws/demo-901',
+      tabId: 'tab-2',
+      leafId: 'leaf-2',
+      title: st.shellTitle,
+      verdict: 'live',
+      lastOutputAt: st.agentUpdatedAt
+    }
+  ]
+  if (st.extraTerminal) {
+    terminals.push({
+      handle: 'term_shell_2',
+      ptyId: 'pty_shell_2',
+      worktreeId: 'repo-1::/tmp/ws/demo-901',
+      worktreePath: '/tmp/ws/demo-901',
+      tabId: 'tab-3',
+      leafId: 'leaf-3',
+      title: 'zsh',
+      verdict: 'live',
+      lastOutputAt: st.agentUpdatedAt
+    })
+  }
+  console.log(JSON.stringify({ ok: true, result: { terminals } }))
+  process.exit(0)
+}
+if (args[0] === 'orchestration' && args[1] === 'run-list') {
+  console.log(JSON.stringify({ ok: true, result: { runs: [] } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ ok: true, result: {} }))
+`,
+    { mode: 0o755 }
+  )
+
+  process.env.ORCA_CLI_COMMAND = fakeCli
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  try {
+    const host = mockHost({
+      settings: {
+        language: 'en',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir: path.join(tmpDir, 'notes'),
+        boardWorkspaceName: '',
+        defaultAgent: 'claude',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-demo-901',
+              kind: 'worktree',
+              name: 'DEMO-901',
+              project: 'web-app',
+              projectId: 'repo-1',
+              path: '/tmp/ws/demo-901',
+              branch: 'feat/DEMO-901',
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+
+    const worker = await mountWorker(main, { host })
+    await worker.request('board.getSnapshot', { force: true })
+    const initialPosts = worker.posts.length
+
+    // 1) Shell terminal title changes on workspace.changed must NOT schedule or broadcast updates
+    await worker.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-demo-901',
+        branch: 'feat/DEMO-901',
+        displayName: 'DEMO-901',
+        terminals: [{ id: 'pty_shell_1', title: 'zsh' }]
+      }
+    })
+    await writeCliState({
+      shellTitle: 'git diff --stat',
+      agentTitle: 'Session Turn 2 (renamed)',
+      agentState: 'working',
+      agentUpdatedAt: 1700000009000
+    })
+    await worker.emit('workspace.changed', {
+      context: {
+        workspaceId: 'ws-demo-901',
+        branch: 'feat/DEMO-901',
+        displayName: 'DEMO-901',
+        terminals: [{ id: 'pty_shell_1', title: 'git diff --stat' }]
+      }
+    })
+    // Even if agent.status.changed triggers a refresh while only noisy fields changed, no board.updated is posted
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-demo-901',
+      paneKey: 'tab-1:leaf-1',
+      state: 'working',
+      receivedAt: 1700000009000
+    })
+    await sleep(1050)
+    assert.equal(worker.posts.length, initialPosts)
+
+    // 2) Real agent state transition ('working' -> 'waiting') MUST broadcast board.updated with changeSummary
+    await writeCliState({
+      shellTitle: 'git diff --stat',
+      agentTitle: 'Session Turn 2 (renamed)',
+      agentState: 'waiting',
+      agentUpdatedAt: 1700000020000
+    })
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'ws-demo-901',
+      paneKey: 'tab-1:leaf-1',
+      state: 'waiting',
+      receivedAt: 1700000020000
+    })
+
+    const deadline = Date.now() + 2500
+    while (worker.posts.length === initialPosts && Date.now() < deadline) {
+      await sleep(50)
+    }
+
+    assert.equal(worker.posts.length, initialPosts + 1)
+    const updatePost = worker.posts[worker.posts.length - 1]
+    assert.equal(updatePost.event, 'board.updated')
+    const payload = updatePost.payload as {
+      generatedAt: number
+      stats: { waitingAgents: number }
+      changeSummary?: string
+    }
+    assert.equal(payload.stats.waitingAgents, 1)
+    assert.equal(payload.changeSummary, '1 update: DEMO-901')
+
+    assert.deepEqual(worker.refusals, [])
+    await worker.deactivate()
+  } finally {
+    if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prevCliCmd
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })

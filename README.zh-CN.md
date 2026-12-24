@@ -28,7 +28,7 @@ Mission Board 将你的 Jira 任务、本地自定义任务、跨仓库 Git Work
 通过 Orca CLI 直接从 GitHub 安装：
 
 ```bash
-orca plugin install XGBCCC/mission-board
+orca plugin install jibeoy/mission-board
 ```
 
 由于 Mission Board 以 `trusted-worker` 模式运行并声明了工作区与 Agent 相关权限，首次安装时 Orca 会展示权限清单与内容指纹，按提示附带 `--approve <fingerprint>` 重新执行即可。
@@ -36,7 +36,7 @@ orca plugin install XGBCCC/mission-board
 ### 本地目录加载 / 开发模式
 
 ```bash
-git clone https://github.com/XGBCCC/mission-board.git
+git clone https://github.com/jibeoy/mission-board.git
 cd mission-board
 orca plugin dev load . --json
 ```

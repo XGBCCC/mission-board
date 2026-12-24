@@ -4,6 +4,18 @@ All notable changes to **Mission Board for Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-24
+
+### Fixed
+- **Cross-Platform `Auto (System)` OS Locale Detection**:
+  - Resolves OS display language reliably across platforms when `language` is set to `auto`: macOS (`AppleLanguages` / `AppleLocale`), Linux POSIX locale environment variables (`LC_ALL`, `LC_MESSAGES`, `LANG`, `LANGUAGE`), and Windows native `Intl`.
+
+### Improved
+- **De-Noised Background Sync & Calm Refresh UX**:
+  - Ignores noisy shell terminal title churn and volatile timestamp fields when diffing workspace and board state, eliminating spurious background refresh notifications.
+  - Main board now silently applies incoming background updates at all times unless the user is actively dragging a card or has a modal open (with automatic flush once drag/modal ends).
+  - Redesigned the topbar Refresh button to a calm secondary action with last-sync clock + shortcut tooltip, subtle pending-update indicator when deferred, and explicit localized diff / "Already up to date" toast feedback on manual refresh.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added

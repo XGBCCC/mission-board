@@ -12,7 +12,13 @@ import {
   isMainAgentSession,
   isTestingIssueStatus
 } from './aggregator.ts'
-import { pickText, resolveLocale, t, type UiLocale } from './i18n.ts'
+import {
+  normalizeLanguageSetting,
+  pickText,
+  resolveLocale,
+  t,
+  type UiLocale
+} from './i18n.ts'
 import {
   buildCliEnv,
   clearJiraCache,
@@ -34,6 +40,7 @@ import {
 import type {
   BoardSnapshot,
   MissionAgent,
+  MissionCard,
   MissionColumnId,
   MissionMeta,
   MissionRun,
@@ -54,8 +61,11 @@ const CONVENTIONS_STORAGE_KEY = 'mission.conventions.v1'
 const BOARD_FILE_NAME = 'Mission Board.mission-board'
 const GIT_CACHE_TTL_MS = 30_000
 const INSTALLED_AGENTS_CACHE_TTL_MS = 300_000
+const SYSTEM_LOCALE_CACHE_TTL_MS = 300_000
+const SYSTEM_LOCALE_TIMEOUT_MS = 1_500
 const GIT_INSPECT_CONCURRENCY = 6
 const FALLBACK_DEFAULT_AGENT = 'claude'
+const LOCALE_TAG_RE = /^[a-zA-Z]{2,3}(?:[-_][a-zA-Z0-9]{1,8})*(?:@[a-zA-Z0-9=_.-]+)?$/
 
 interface CachedWorktreeExtra {
   fetchedAt: number
@@ -69,11 +79,135 @@ interface CachedInstalledAgents {
   detectedDefault: string
 }
 
+interface CachedSystemLocale {
+  fetchedAt: number
+  value: string | undefined
+}
+
+export interface DetectSystemLocaleDeps {
+  platform?: NodeJS.Platform
+  env?: NodeJS.ProcessEnv
+  readMacDefault?: (key: 'AppleLanguages' | 'AppleLocale') => Promise<string | null>
+  bypassCache?: boolean
+}
+
 const worktreeExtraCache = new Map<string, CachedWorktreeExtra>()
 let installedAgentsCache: CachedInstalledAgents | null = null
+let systemLocaleCache: CachedSystemLocale | null = null
+let systemLocaleInFlight: Promise<string | undefined> | null = null
 
 export function clearInstalledAgentsCache(): void {
   installedAgentsCache = null
+}
+
+export function clearSystemLocaleCache(): void {
+  systemLocaleCache = null
+  systemLocaleInFlight = null
+}
+
+function normalizePosixLocale(raw?: string | null): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  const base = trimmed.split(/[.@]/)[0]?.trim()
+  if (!base) return undefined
+  const lower = base.toLowerCase()
+  if (lower === 'c' || lower === 'posix') return undefined
+  const normalized = base.replace(/_/g, '-')
+  return LOCALE_TAG_RE.test(normalized) ? normalized : undefined
+}
+
+export function parseAppleLanguages(output: string): string | null {
+  if (typeof output !== 'string') return null
+  const match = output.match(/^\s*\(([\s\S]*)\)\s*$/)
+  if (!match) return null
+  for (const rawItem of match[1].split(',')) {
+    let token = rawItem.trim()
+    if (!token) continue
+    if (
+      (token.startsWith('"') && token.endsWith('"') && token.length >= 2) ||
+      (token.startsWith("'") && token.endsWith("'") && token.length >= 2)
+    ) {
+      token = token.slice(1, -1).trim()
+    }
+    if (!token) continue
+    if (LOCALE_TAG_RE.test(token)) {
+      return token
+    }
+  }
+  return null
+}
+
+async function readMacGlobalDefault(key: 'AppleLanguages' | 'AppleLocale'): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync('defaults', ['read', '-g', key], {
+      timeout: SYSTEM_LOCALE_TIMEOUT_MS,
+      maxBuffer: 64 * 1024,
+      env: buildCliEnv()
+    })
+    return stdout
+  } catch {
+    return null
+  }
+}
+
+export async function detectSystemLocale(
+  deps?: DetectSystemLocaleDeps
+): Promise<string | undefined> {
+  const useCache =
+    !deps?.bypassCache && !deps?.platform && !deps?.env && !deps?.readMacDefault
+  if (
+    useCache &&
+    systemLocaleCache &&
+    Date.now() - systemLocaleCache.fetchedAt < SYSTEM_LOCALE_CACHE_TTL_MS
+  ) {
+    return systemLocaleCache.value
+  }
+
+  const run = async (): Promise<string | undefined> => {
+    const platform = deps?.platform ?? process.platform
+    if (platform === 'darwin') {
+      const reader = deps?.readMacDefault ?? readMacGlobalDefault
+      const langsOut = await reader('AppleLanguages')
+      const firstLang = langsOut ? parseAppleLanguages(langsOut) : null
+      if (firstLang) return firstLang
+      const localeOut = await reader('AppleLocale')
+      return normalizePosixLocale(localeOut)
+    }
+    if (platform === 'linux') {
+      const env = deps?.env ?? process.env
+      const raw = env.LC_ALL?.trim() || env.LC_MESSAGES?.trim() || env.LANG?.trim()
+      return normalizePosixLocale(raw)
+    }
+    // win32 / other: Node/V8 Intl.DateTimeFormat natively reads user locale
+    return undefined
+  }
+
+  if (!useCache) {
+    return run()
+  }
+
+  if (!systemLocaleInFlight) {
+    systemLocaleInFlight = run()
+      .then((value) => {
+        systemLocaleCache = { fetchedAt: Date.now(), value }
+        return value
+      })
+      .finally(() => {
+        systemLocaleInFlight = null
+      })
+  }
+  return systemLocaleInFlight
+}
+
+export async function resolveEffectiveLocale(
+  languageSetting?: unknown,
+  deps?: DetectSystemLocaleDeps
+): Promise<UiLocale> {
+  const normalized = normalizeLanguageSetting(languageSetting)
+  if (normalized === 'en') return 'en'
+  if (normalized === 'zh') return 'zh'
+  const systemLocale = await detectSystemLocale(deps)
+  return resolveLocale('auto', systemLocale)
 }
 
 async function detectInstalledAgents(
@@ -585,7 +719,7 @@ async function collectSnapshot(
   const forceJira = Boolean(options?.forceJira)
   const warnings: string[] = []
   const settings = await orca.settings.get()
-  const locale = resolveLocale(settings.language)
+  const locale = await resolveEffectiveLocale(settings.language)
 
   const jiraEnabled = settings.jiraEnabled !== false
   const jiraJql =
@@ -1040,7 +1174,7 @@ async function openFullBoardView(
   orca: OrcaWorkerApi
 ): Promise<{ opened: boolean; message?: string; bootstrapped?: boolean }> {
   const settings = await orca.settings.get()
-  const locale = resolveLocale(settings.language)
+  const locale = await resolveEffectiveLocale(settings.language)
   const preferredName =
     typeof settings.boardWorkspaceName === 'string' ? settings.boardWorkspaceName.trim() : ''
 
@@ -1137,11 +1271,144 @@ export function deactivate(): void {
   clearNotesCache()
   clearJiraCache()
   clearInstalledAgentsCache()
+  clearSystemLocaleCache()
+}
+
+function missionVisibleSignature(m: MissionCard): string {
+  return JSON.stringify([
+    m.key,
+    m.title,
+    m.column,
+    m.issueStatus,
+    m.isZombie ? 1 : 0,
+    m.jiraClosedWorkPending ? 1 : 0,
+    m.shippedMarked ? 1 : 0,
+    m.allWorktreesMerged ? 1 : 0,
+    m.hasDirtyWorktree ? 1 : 0,
+    m.hasLocalNote ? 1 : 0,
+    m.docUrl,
+    m.notes,
+    m.promptBlocks.map((p) => `${p.id}:${p.title ?? ''}:${p.content}`),
+    m.handoff
+      ? [m.handoff.summary, m.handoff.blockedBy, m.handoff.mocked, m.handoff.nextStep]
+      : null,
+    m.worktrees.length,
+    m.openAgentCount,
+    m.activeAgentCount,
+    m.waitingAgentCount,
+    m.unreadDoneAgentCount,
+    m.openDoneAgentCount,
+    m.mainSessionCount,
+    m.agents
+      .filter((a) => a.kind !== 'history')
+      .map((a) => `${a.sessionId}:${a.kind}:${a.state}`)
+      .sort(),
+    m.worktrees
+      .map((w) => [
+        w.id,
+        w.branch,
+        w.workspaceStatus,
+        w.gitState?.dirtyCount ?? -1,
+        w.gitState?.unpushedCount ?? -1,
+        w.gitState?.mergedToMainRef ?? '',
+        w.gitState?.mergedToDevelop ? 1 : 0,
+        (w.plainTerminals ?? []).length,
+        (w.plainTerminals ?? []).map((pt) => pt.handle).sort()
+      ])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+  ])
+}
+
+export function buildBoardFingerprint(snap: BoardSnapshot): string {
+  return JSON.stringify({
+    locale: snap.locale,
+    stats: snap.stats,
+    defaultAgent: snap.defaultAgent,
+    availableAgents: snap.availableAgents,
+    jiraEnabled: snap.diagnostics.jiraEnabled,
+    jiraConnected: snap.diagnostics.jiraConnected,
+    jiraIssueCount: snap.diagnostics.jiraIssueCount,
+    localNoteCount: snap.diagnostics.localNoteCount,
+    hasFolderWorkspace: snap.diagnostics.hasFolderWorkspace,
+    missions: snap.missions
+      .slice()
+      .sort((a, b) => a.key.localeCompare(b.key))
+      .map((m) => missionVisibleSignature(m))
+  })
+}
+
+export function summarizeBoardChanges(
+  prev: BoardSnapshot,
+  next: BoardSnapshot,
+  locale: UiLocale = next.locale
+): string | undefined {
+  const prevByKey = new Map<string, string>()
+  for (const m of prev.missions) {
+    prevByKey.set(m.key, missionVisibleSignature(m))
+  }
+  const nextByKey = new Map<string, string>()
+  const changedKeys: string[] = []
+  for (const m of next.missions) {
+    const sig = missionVisibleSignature(m)
+    nextByKey.set(m.key, sig)
+    if (prevByKey.get(m.key) !== sig) {
+      changedKeys.push(m.key)
+    }
+  }
+  for (const m of prev.missions) {
+    if (!nextByKey.has(m.key)) {
+      changedKeys.push(m.key)
+    }
+  }
+
+  if (changedKeys.length > 0) {
+    const sep = pickText(locale, '、', ', ')
+    const shown = changedKeys.slice(0, 3).join(sep)
+    const more =
+      changedKeys.length > 3
+        ? t(locale, 'refresh.moreSuffix', { count: changedKeys.length - 3 })
+        : ''
+    const keysText = `${shown}${more}`
+    return changedKeys.length === 1
+      ? t(locale, 'refresh.updateSingle', { keys: keysText })
+      : t(locale, 'refresh.updateMulti', { count: changedKeys.length, keys: keysText })
+  }
+
+  const deltas: string[] = []
+  if (prev.diagnostics.jiraConnected !== next.diagnostics.jiraConnected) {
+    deltas.push(
+      next.diagnostics.jiraConnected
+        ? t(locale, 'refresh.jiraConnected')
+        : t(locale, 'refresh.jiraDisconnected')
+    )
+  }
+  const jiraDelta = next.diagnostics.jiraIssueCount - prev.diagnostics.jiraIssueCount
+  if (jiraDelta !== 0) {
+    deltas.push(
+      t(locale, 'refresh.deltaJira', { delta: `${jiraDelta > 0 ? '+' : ''}${jiraDelta}` })
+    )
+  }
+  const wtDelta = next.stats.totalWorktrees - prev.stats.totalWorktrees
+  if (wtDelta !== 0) {
+    deltas.push(
+      t(locale, 'refresh.deltaWorktrees', { delta: `${wtDelta > 0 ? '+' : ''}${wtDelta}` })
+    )
+  }
+  if (deltas.length > 0) {
+    return deltas.join(' · ')
+  }
+
+  if (buildBoardFingerprint(prev) !== buildBoardFingerprint(next)) {
+    return t(locale, 'refresh.boardSettings')
+  }
+
+  return undefined
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
   let cachedSnapshot: BoardSnapshot | null = null
   let lastBroadcastFingerprint = ''
+  let lastBroadcastSnapshot: BoardSnapshot | null = null
   let inFlightRefresh: Promise<BoardSnapshot> | null = null
   let pendingFocusMission: { key: string; openNewSession?: boolean; setAt: number } | null = null
 
@@ -1151,50 +1418,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   async function getCurrentLocale(): Promise<UiLocale> {
     const settings = await orca.settings.get()
-    return resolveLocale(settings.language)
-  }
-
-  function buildFingerprint(snap: BoardSnapshot): string {
-    return JSON.stringify({
-      locale: snap.locale,
-      stats: snap.stats,
-      defaultAgent: snap.defaultAgent,
-      availableAgents: snap.availableAgents,
-      jiraConnected: snap.diagnostics.jiraConnected,
-      jiraIssueCount: snap.diagnostics.jiraIssueCount,
-      localNoteCount: snap.diagnostics.localNoteCount,
-      hasFolderWorkspace: snap.diagnostics.hasFolderWorkspace,
-      keys: snap.missions.map((m) => [
-        m.key,
-        m.column,
-        m.isZombie ? 1 : 0,
-        m.jiraClosedWorkPending ? 1 : 0,
-        m.shippedMarked ? 1 : 0,
-        m.allWorktreesMerged ? 1 : 0,
-        m.hasDirtyWorktree ? 1 : 0,
-        m.hasLocalNote ? 1 : 0,
-        m.docUrl,
-        m.notes.length,
-        m.promptBlocks.length,
-        m.handoff?.updatedAt ?? 0,
-        m.worktrees.length,
-        m.openAgentCount,
-        m.activeAgentCount,
-        m.waitingAgentCount,
-        m.unreadDoneAgentCount,
-        m.mainSessionCount,
-        m.latestMainSessionAt,
-        m.agents
-          .slice(0, 5)
-          .map((a) => `${a.sessionId}:${a.kind}:${a.state}:${a.title}`)
-          .join('|'),
-        m.worktrees.map((w) => [
-          w.gitState?.dirtyCount ?? -1,
-          w.gitState?.mergedToMainRef ?? '',
-          (w.plainTerminals ?? []).map((t) => `${t.handle}:${t.title}`).join(',')
-        ])
-      ])
-    })
+    return resolveEffectiveLocale(settings.language)
   }
 
   function updateStatusBar(snap: BoardSnapshot): void {
@@ -1254,6 +1478,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       return cachedSnapshot
     }
 
+    const baseSnapshot = lastBroadcastSnapshot ?? cachedSnapshot
     if (!inFlightRefresh) {
       inFlightRefresh = collectSnapshot(orca, {
         useGitCache: mode !== 'force',
@@ -1270,19 +1495,25 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const snap = await inFlightRefresh
-    const fingerprint = buildFingerprint(snap)
+    const fingerprint = buildBoardFingerprint(snap)
 
     if (
       broadcast === 'always' ||
       (broadcast === 'if-changed' && fingerprint !== lastBroadcastFingerprint)
     ) {
+      const changeSummary = baseSnapshot
+        ? summarizeBoardChanges(baseSnapshot, snap, snap.locale)
+        : undefined
       lastBroadcastFingerprint = fingerprint
+      lastBroadcastSnapshot = snap
       orca.panels.post('board.updated', {
         generatedAt: snap.generatedAt,
-        stats: snap.stats
+        stats: snap.stats,
+        ...(changeSummary ? { changeSummary } : {})
       })
     } else if (broadcast === 'none') {
       lastBroadcastFingerprint = fingerprint
+      lastBroadcastSnapshot = snap
     }
 
     return snap
@@ -1317,6 +1548,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       clearNotesCache()
       clearJiraCache()
       clearInstalledAgentsCache()
+      clearSystemLocaleCache()
       scheduleRefresh(300)
     })
   )
@@ -1324,8 +1556,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.events.on('workspace.changed', (payload) => {
       const ctx = payload.context
       if (!ctx?.workspaceId) return
-      const sig = (ctx.terminals ?? [])
-        .map((t) => `${t.id}:${t.title ?? ''}`)
+      const sig = Array.from(
+        new Set(
+          (ctx.terminals ?? [])
+            .map((term) => String(term.id ?? '').trim())
+            .filter(Boolean)
+        )
+      )
         .sort()
         .join('|')
       const prev = terminalsSigByWs.get(ctx.workspaceId)
@@ -1956,7 +2193,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('mission.saveNote', async (input) => {
       const settings = await orca.settings.get()
-      const locale = resolveLocale(settings.language)
+      const locale = await resolveEffectiveLocale(settings.language)
       const notesDir = resolveNotesDir(typeof settings.notesDir === 'string' ? settings.notesDir : '')
       const res = await saveMissionNote(notesDir, input, locale)
       if (res.ok) {
@@ -1969,7 +2206,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('mission.openNoteFile', async (input) => {
       const settings = await orca.settings.get()
-      const locale = resolveLocale(settings.language)
+      const locale = await resolveEffectiveLocale(settings.language)
       const notesDir = resolveNotesDir(typeof settings.notesDir === 'string' ? settings.notesDir : '')
       const card = cachedSnapshot?.missions.find((m) => m.key === input.missionKey.trim())
       const ensured = await ensureMissionNoteFile(
@@ -2134,7 +2371,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('mission.deleteLocal', async ({ missionKey, forceWorktrees }) => {
       const settings = await orca.settings.get()
-      const locale = resolveLocale(settings.language)
+      const locale = await resolveEffectiveLocale(settings.language)
       const normalizedKey = missionKey.trim()
       if (!normalizedKey) {
         return {

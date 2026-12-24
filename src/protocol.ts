@@ -421,7 +421,7 @@ declare module 'orca' {
     }
   }
   interface PluginPanelEvents {
-    'board.updated': { generatedAt: number; stats: BoardStats }
+    'board.updated': { generatedAt: number; stats: BoardStats; changeSummary?: string }
     'board.focusMission': { key: string; openNewSession?: boolean }
   }
 }

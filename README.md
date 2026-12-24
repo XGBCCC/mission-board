@@ -28,7 +28,7 @@ Mission Board brings your Jira issues, custom local missions, cross-repo Git wor
 Install directly from GitHub via the Orca CLI:
 
 ```bash
-orca plugin install XGBCCC/mission-board
+orca plugin install jibeoy/mission-board
 ```
 
 Because Mission Board runs as a `trusted-worker` plugin with workspace and agent capabilities, Orca will display the requested permissions and a content fingerprint on first install; re-run with `--approve <fingerprint>` as prompted by Orca.
@@ -36,7 +36,7 @@ Because Mission Board runs as a `trusted-worker` plugin with workspace and agent
 ### Local Folder Install / Development
 
 ```bash
-git clone https://github.com/XGBCCC/mission-board.git
+git clone https://github.com/jibeoy/mission-board.git
 cd mission-board
 orca plugin dev load . --json
 ```
