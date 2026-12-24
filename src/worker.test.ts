@@ -528,6 +528,7 @@ test('aggregator has zero private defaults, routes columns by Jira categoryKey +
       jiraIssueCount: jiraIssues.length,
       localNoteCount: localNotes.length,
       notesDir: '/notes',
+      hasFolderWorkspace: true,
       warnings: []
     }
   })
@@ -563,57 +564,64 @@ test('renders repo branch templates, resume prompt, and minimal new-session cont
   assert.equal(renderBranchTemplate('dev/{KEY}', 'demo-101'), 'dev/DEMO-101')
   assert.equal(renderBranchTemplate('feat/{slug}', 'Auth Flow'), 'feat/auth-flow')
 
-  const prompt = buildResumePrompt(
-    {
-      key: 'DEMO-101',
-      title: 'Auth refactor',
-      source: 'jira',
-      column: 'waiting',
-      priority: '',
-      jiraUrl: '',
-      docUrl: '',
-      issueStatus: 'In Progress',
-      issueStatusCategory: 'indeterminate',
-      issueType: 'Story',
-      issueDescription: '',
-      hasLocalNote: true,
-      notes: 'UI done, pending OAuth endpoint',
-      promptBlocks: [],
-      worktrees: [],
-      agents: [],
-      runs: [],
-      handoff: {
-        summary: 'Frontend form complete',
-        blockedBy: 'Auth API deployment',
-        mocked: '6 mock user profiles',
-        nextStep: 'Switch to real endpoint',
-        updatedAt: 100
-      },
-      isZombie: false,
-      zombieReason: '',
-      jiraClosedWorkPending: false,
-      shippedMarked: false,
-      allWorktreesMerged: false,
-      hasDirtyWorktree: false,
-      activeAgentCount: 0,
-      waitingAgentCount: 0,
-      unreadDoneAgentCount: 0,
-      openDoneAgentCount: 0,
-      openAgentCount: 0,
-      mainSessionCount: 0,
-      latestMainSessionAt: 0,
-      latestProgress: '',
+  const cardInput = {
+    key: 'DEMO-101',
+    title: 'Auth refactor',
+    source: 'jira' as const,
+    column: 'waiting' as const,
+    priority: '',
+    jiraUrl: '',
+    docUrl: '',
+    issueStatus: 'In Progress',
+    issueStatusCategory: 'indeterminate',
+    issueType: 'Story',
+    issueDescription: '',
+    hasLocalNote: true,
+    notes: 'UI done, pending OAuth endpoint',
+    promptBlocks: [],
+    worktrees: [],
+    agents: [],
+    runs: [],
+    handoff: {
+      summary: 'Frontend form complete',
+      blockedBy: 'Auth API deployment',
+      mocked: '6 mock user profiles',
+      nextStep: 'Switch to real endpoint',
       updatedAt: 100
     },
-    'API is live on staging'
-  )
+    isZombie: false,
+    zombieReason: '',
+    jiraClosedWorkPending: false,
+    shippedMarked: false,
+    allWorktreesMerged: false,
+    hasDirtyWorktree: false,
+    activeAgentCount: 0,
+    waitingAgentCount: 0,
+    unreadDoneAgentCount: 0,
+    openDoneAgentCount: 0,
+    openAgentCount: 0,
+    mainSessionCount: 0,
+    latestMainSessionAt: 0,
+    latestProgress: '',
+    updatedAt: 100
+  }
 
-  assert.ok(prompt.includes('不盲信旧快照'))
-  assert.ok(prompt.includes('6 mock user profiles'))
-  assert.ok(prompt.includes('UI done, pending OAuth endpoint'))
-  assert.ok(prompt.includes('API is live on staging'))
+  const promptEn = buildResumePrompt(cardInput, 'API is live on staging', 'en')
+  assert.ok(promptEn.includes('[Mission Resume: DEMO-101]'))
+  assert.ok(promptEn.includes('do not blindly trust old snapshots'))
+  assert.ok(promptEn.includes('6 mock user profiles'))
+  assert.ok(promptEn.includes('UI done, pending OAuth endpoint'))
+  assert.ok(promptEn.includes('API is live on staging'))
+  assert.equal(/[\u4e00-\u9fff]/.test(promptEn), false)
 
-  const promptWithWorktrees = buildNewSessionContextPrompt({
+  const promptZh = buildResumePrompt(cardInput, 'API is live on staging', 'zh')
+  assert.ok(promptZh.includes('【任务唤醒：DEMO-101】'))
+  assert.ok(promptZh.includes('不盲信旧快照'))
+  assert.ok(promptZh.includes('6 mock user profiles'))
+  assert.ok(promptZh.includes('UI done, pending OAuth endpoint'))
+  assert.ok(promptZh.includes('API is live on staging'))
+
+  const sampleContextCard = {
     key: 'DEMO-101',
     title: 'Notification center',
     worktrees: [
@@ -633,9 +641,19 @@ test('renders repo branch templates, resume prompt, and minimal new-session cont
         lastActivityAt: 100
       }
     ]
-  })
+  }
+
   assert.equal(
-    promptWithWorktrees,
+    buildNewSessionContextPrompt(sampleContextCard, 'en'),
+    [
+      '[Mission Context: DEMO-101] Notification center',
+      '',
+      'Linked worktrees:',
+      '- web-app | branch: DEMO-101 | path: /wt/1'
+    ].join('\n')
+  )
+  assert.equal(
+    buildNewSessionContextPrompt(sampleContextCard, 'zh'),
     [
       '【任务背景：DEMO-101】Notification center',
       '',
@@ -773,6 +791,7 @@ test('distinguishes main sessions from worker sub-sessions and protects unmerged
       jiraIssueCount: 9,
       localNoteCount: 0,
       notesDir: '/notes',
+      hasFolderWorkspace: true,
       warnings: []
     }
   })
@@ -833,6 +852,7 @@ test('hides shipped missions with zero worktrees from active columns while keepi
       jiraIssueCount: 1,
       localNoteCount: 0,
       notesDir: '/notes',
+      hasFolderWorkspace: true,
       warnings: []
     }
   })
@@ -1724,6 +1744,458 @@ echo '{"ok":true,"result":{}}'
   } finally {
     if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
     else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+
+test('backend supports full en and zh localization across cleanup guards, aggregator reasons, notes, Jira warnings, and snapshot status bar', async () => {
+  const cjkRe = /[\u4e00-\u9fff]/
+
+  // 1) evaluateWorktreeCleanupGuard defaults to en and supports zh
+  const dirtyGit = {
+    dirtyCount: 3,
+    unpushedCount: 0,
+    mergedToMainRef: 'main',
+    mergedToDevelop: false,
+    noOwnCommitsBaseRef: null,
+    behindMainCount: 0,
+    hasUpstream: true,
+    checked: true
+  }
+  const guardDefault = main.evaluateWorktreeCleanupGuard(
+    { isMainWorktree: false, path: '/tmp/wt' },
+    dirtyGit
+  )
+  assert.equal(guardDefault.allowed, false)
+  if (!guardDefault.allowed) {
+    assert.ok(guardDefault.message.includes('3 uncommitted changes'))
+    assert.equal(cjkRe.test(guardDefault.message), false)
+  }
+
+  const guardZh = main.evaluateWorktreeCleanupGuard(
+    { isMainWorktree: false, path: '/tmp/wt' },
+    dirtyGit,
+    'zh'
+  )
+  assert.equal(guardZh.allowed, false)
+  if (!guardZh.allowed) {
+    assert.ok(guardZh.message.includes('仍有 3 项未提交改动'))
+  }
+
+  const devOnlyGit = {
+    dirtyCount: 0,
+    unpushedCount: 0,
+    mergedToMainRef: null,
+    mergedToDevelop: true,
+    noOwnCommitsBaseRef: null,
+    behindMainCount: 0,
+    hasUpstream: true,
+    checked: true
+  }
+  const devEn = main.evaluateWorktreeCleanupGuard(
+    { isMainWorktree: false, path: '/tmp/wt' },
+    devOnlyGit,
+    'en'
+  )
+  const devZh = main.evaluateWorktreeCleanupGuard(
+    { isMainWorktree: false, path: '/tmp/wt' },
+    devOnlyGit,
+    'zh'
+  )
+  assert.equal(devEn.allowed, false)
+  assert.equal(devZh.allowed, false)
+  if (!devEn.allowed && !devZh.allowed) {
+    assert.ok(devEn.message.includes('only merged into develop'))
+    assert.equal(cjkRe.test(devEn.message), false)
+    assert.ok(devZh.message.includes('仅合入 develop'))
+  }
+
+  // 2) aggregateBoard localizes snapshot.locale, zombieReason, latestProgress waiting prefix, and shipped status
+  const baseAggInput = {
+    worktrees: [
+      {
+        id: 'r1::/wt/clean',
+        repoId: 'r1',
+        repoName: 'web-app',
+        path: '/wt/clean',
+        branch: 'DEMO-801',
+        displayName: 'DEMO-801',
+        isMainWorktree: false,
+        workspaceStatus: 'in-progress',
+        comment: '',
+        parentWorktreeId: null,
+        childWorktreeIds: [],
+        jiraKeys: ['DEMO-801'],
+        lastActivityAt: 1000,
+        gitState: {
+          dirtyCount: 0,
+          unpushedCount: 0,
+          mergedToMainRef: 'main',
+          mergedToDevelop: false,
+          noOwnCommitsBaseRef: null,
+          behindMainCount: 0,
+          hasUpstream: true,
+          checked: true
+        }
+      },
+      {
+        id: 'r1::/wt/wait',
+        repoId: 'r1',
+        repoName: 'web-app',
+        path: '/wt/wait',
+        branch: 'DEMO-802',
+        displayName: 'DEMO-802',
+        isMainWorktree: false,
+        workspaceStatus: 'waiting-backend',
+        comment: '',
+        parentWorktreeId: null,
+        childWorktreeIds: [],
+        jiraKeys: ['DEMO-802'],
+        lastActivityAt: 1200
+      }
+    ],
+    agents: [],
+    runs: [],
+    jiraIssues: [],
+    localNotes: [],
+    repos: [],
+    metas: {
+      'DEMO-801': { key: 'DEMO-801', shippedMarked: true, shippedAt: 2000, updatedAt: 2000 },
+      'DEMO-802': {
+        key: 'DEMO-802',
+        columnOverride: 'waiting' as const,
+        handoff: {
+          summary: 'UI complete',
+          blockedBy: 'Auth API',
+          mocked: '',
+          nextStep: '',
+          updatedAt: 2100
+        },
+        updatedAt: 2100
+      },
+      'LOCAL-SHIPPED': {
+        key: 'LOCAL-SHIPPED',
+        title: 'Shipped local mission',
+        isCustomCampaign: true,
+        shippedMarked: true,
+        shippedAt: 2200,
+        updatedAt: 2200
+      }
+    },
+    conventions: DEFAULT_REPO_CONVENTIONS,
+    showMainWorktrees: false,
+    diagnostics: {
+      orcaCliAvailable: true,
+      jiraEnabled: false,
+      jiraConnected: false,
+      jiraIssueCount: 0,
+      localNoteCount: 0,
+      notesDir: '/notes',
+      hasFolderWorkspace: false,
+      warnings: []
+    }
+  }
+
+  const enSnap = aggregateBoard({ ...baseAggInput, locale: 'en' })
+  assert.equal(enSnap.locale, 'en')
+  const enCleanup = enSnap.missions.find((m) => m.key === 'DEMO-801')
+  const enWaiting = enSnap.missions.find((m) => m.key === 'DEMO-802')
+  assert.ok(enCleanup?.zombieReason.includes('Marked shipped'))
+  assert.ok(enCleanup?.zombieReason.includes('Merged to main and clean'))
+  assert.equal(cjkRe.test(enCleanup?.zombieReason ?? ''), false)
+  assert.ok(enWaiting?.latestProgress.startsWith('Blocked: Auth API'))
+  assert.equal(cjkRe.test(enWaiting?.latestProgress ?? ''), false)
+  assert.equal(enSnap.closedIssues?.find((c) => c.key === 'LOCAL-SHIPPED')?.status, 'Shipped')
+
+  const zhSnap = aggregateBoard({ ...baseAggInput, locale: 'zh' })
+  assert.equal(zhSnap.locale, 'zh')
+  const zhCleanup = zhSnap.missions.find((m) => m.key === 'DEMO-801')
+  const zhWaiting = zhSnap.missions.find((m) => m.key === 'DEMO-802')
+  assert.ok(zhCleanup?.zombieReason.includes('已标记上线'))
+  assert.ok(zhCleanup?.zombieReason.includes('可安全清理'))
+  assert.ok(zhWaiting?.latestProgress.startsWith('等：Auth API'))
+  assert.equal(zhSnap.closedIssues?.find((c) => c.key === 'LOCAL-SHIPPED')?.status, '已标记上线')
+
+  // 3) Jira JQL failure warning and note errors respect locale
+  clearJiraCache()
+  const failCli = async <T,>(args: string[]): Promise<T | null> => {
+    if (args[0] === 'jira' && args[1] === 'connection') {
+      return { connected: true, sites: [{ id: 's1', url: 'https://jira.example.com' }] } as T
+    }
+    return null
+  }
+  const jiraWarnEn = await fetchJiraSnapshot({ enabled: true, locale: 'en', force: true, runCli: failCli })
+  assert.ok(jiraWarnEn.warning?.includes('Jira JQL query failed'))
+  assert.equal(cjkRe.test(jiraWarnEn.warning ?? ''), false)
+  const jiraWarnZh = await fetchJiraSnapshot({ enabled: true, locale: 'zh', force: true, runCli: failCli })
+  assert.ok(jiraWarnZh.warning?.includes('Jira JQL 查询失败'))
+  clearJiraCache()
+
+  const invalidNoteEn = await saveMissionNote('/tmp/unused', { missionKey: '../bad', notes: 'x', promptBlocks: [] }, 'en')
+  assert.equal(invalidNoteEn.ok, false)
+  assert.equal(cjkRe.test(invalidNoteEn.message ?? ''), false)
+  const invalidNoteZh = await saveMissionNote('/tmp/unused', { missionKey: '../bad', notes: 'x', promptBlocks: [] }, 'zh')
+  assert.equal(invalidNoteZh.ok, false)
+  assert.ok(invalidNoteZh.message?.includes('无效的任务 Key'))
+
+  // 4) Worker resolves locale from settings.language and updates statusBar + diagnostics.hasFolderWorkspace
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-locale-worker-'))
+  const fakeCli = path.join(tmpDir, 'fake-orca.mjs')
+  const prevCliCmd = process.env.ORCA_CLI_COMMAND
+  await fs.writeFile(
+    fakeCli,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args[0] === 'agent' && args[1] === 'installed') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [{ id: 'claude', default: true }] } }))
+  process.exit(0)
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { terminals: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'orchestration' && args[1] === 'run-list') {
+  console.log(JSON.stringify({ ok: true, result: { runs: [] } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ ok: true, result: {} }))
+`,
+    { mode: 0o755 }
+  )
+  process.env.ORCA_CLI_COMMAND = fakeCli
+
+  try {
+    const host = mockHost({
+      settings: {
+        language: 'en',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir: path.join(tmpDir, 'notes'),
+        boardWorkspaceName: '',
+        defaultAgent: '',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true }
+      }
+    })
+    const worker = await mountWorker(main, { host })
+    const snap = await worker.request('board.getSnapshot', { force: true })
+    assert.equal(snap.locale, 'en')
+    assert.equal(snap.diagnostics.hasFolderWorkspace, false)
+
+    const statusCalls = host.callsOf('statusBar.update')
+    assert.ok(statusCalls.length > 0)
+    const lastStatus = statusCalls[statusCalls.length - 1] as { text?: string; tooltip?: string }
+    assert.equal(cjkRe.test(lastStatus.text ?? ''), false)
+    assert.equal(cjkRe.test(lastStatus.tooltip ?? ''), false)
+
+    const cleanupNotFoundEn = await worker.request('mission.cleanupWorktree', { worktreeId: 'missing-wt' })
+    assert.equal(cleanupNotFoundEn.ok, false)
+    assert.equal(cjkRe.test(cleanupNotFoundEn.message), false)
+
+    await worker.deactivate()
+  } finally {
+    if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    await fs.rm(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('board.openFullView auto-bootstraps ~/.mission-board folder workspace via orca repo add and degrades gracefully when CLI fails', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'mb-bootstrap-board-'))
+  const fakeHome = path.join(tmpDir, 'home')
+  const expectedBoardDir = path.join(fakeHome, '.mission-board')
+  const cliLogPath = path.join(tmpDir, 'cli-calls.jsonl')
+  const modePath = path.join(tmpDir, 'mode.txt')
+  const fakeCli = path.join(tmpDir, 'fake-orca.mjs')
+  const prevCliCmd = process.env.ORCA_CLI_COMMAND
+  const prevHome = process.env.HOME
+
+  await fs.mkdir(fakeHome, { recursive: true })
+  await fs.writeFile(
+    fakeCli,
+    `#!/usr/bin/env node
+import * as fs from 'node:fs'
+const args = process.argv.slice(2)
+fs.appendFileSync(${JSON.stringify(cliLogPath)}, JSON.stringify(args) + '\\n')
+const mode = fs.readFileSync(${JSON.stringify(modePath)}, 'utf8').trim()
+if (args[0] === 'repo' && args[1] === 'add') {
+  if (mode === 'fail') {
+    console.log(JSON.stringify({ ok: false, error: { code: 'cli_error', message: 'daemon offline' } }))
+    process.exit(0)
+  }
+  console.log(JSON.stringify({ ok: true, result: { id: 'folder-auto-1', kind: 'folder' } }))
+  process.exit(0)
+}
+if (args[0] === 'agent' && args[1] === 'installed') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [{ id: 'claude', default: true }] } }))
+  process.exit(0)
+}
+if (args[0] === 'worktree' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { worktrees: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'agent' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { agents: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'terminal' && args[1] === 'list') {
+  console.log(JSON.stringify({ ok: true, result: { terminals: [] } }))
+  process.exit(0)
+}
+if (args[0] === 'orchestration' && args[1] === 'run-list') {
+  console.log(JSON.stringify({ ok: true, result: { runs: [] } }))
+  process.exit(0)
+}
+console.log(JSON.stringify({ ok: true, result: {} }))
+`,
+    { mode: 0o755 }
+  )
+
+  process.env.ORCA_CLI_COMMAND = fakeCli
+  process.env.HOME = fakeHome
+
+  try {
+    // 1) Success path: workspace.list initially has no folder workspace, CLI adds ~/.mission-board, second query returns it
+    await fs.writeFile(modePath, 'ok', 'utf8')
+    await fs.writeFile(cliLogPath, '', 'utf8')
+    const cliLogExistsRepoAdd = async () => {
+      const raw = await fs.readFile(cliLogPath, 'utf8').catch(() => '')
+      return raw.includes('"repo","add"')
+    }
+    const hostDynamic = mockHost({
+      settings: {
+        language: 'en',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir: path.join(tmpDir, 'notes'),
+        boardWorkspaceName: '',
+        defaultAgent: '',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': async () => {
+          if (await cliLogExistsRepoAdd()) {
+            return {
+              workspaces: [
+                {
+                  id: 'ws-mission-board-folder',
+                  kind: 'folder',
+                  name: '.mission-board',
+                  project: '.mission-board',
+                  projectId: 'p-mb',
+                  path: expectedBoardDir,
+                  branch: null,
+                  hostId: 'local'
+                }
+              ],
+              truncated: false
+            }
+          }
+          return {
+            workspaces: [
+              {
+                id: 'wt-only-1',
+                kind: 'worktree',
+                name: 'main',
+                project: 'web-app',
+                projectId: 'p1',
+                path: path.join(tmpDir, 'web-app'),
+                branch: 'main',
+                hostId: 'local'
+              }
+            ],
+            truncated: false
+          }
+        },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true },
+        'notifications.show': { ok: true }
+      }
+    })
+
+    const workerOk = await mountWorker(main, { host: hostDynamic })
+    const openRes = await workerOk.request('board.openFullView', {})
+    assert.equal(openRes.opened, true)
+
+    // Verify ~/.mission-board directory and Mission Board.mission-board file were created
+    await fs.access(path.join(expectedBoardDir, 'Mission Board.mission-board'))
+
+    // Verify `orca repo add --path <dir> --kind folder --json` was invoked
+    const cliLines: string[][] = String(await fs.readFile(cliLogPath, 'utf8'))
+      .split('\n')
+      .filter(Boolean)
+      .map((l: string) => JSON.parse(l) as string[])
+    const repoAddCall = cliLines.find((c: string[]) => c[0] === 'repo' && c[1] === 'add')
+    assert.deepEqual(repoAddCall, [
+      'repo',
+      'add',
+      '--path',
+      expectedBoardDir,
+      '--kind',
+      'folder',
+      '--json'
+    ])
+
+    // Verify workspace.open and editor.open were called on the bootstrapped folder workspace
+    assert.deepEqual(hostDynamic.callsOf('workspace.open'), [
+      { workspaceId: 'ws-mission-board-folder' }
+    ])
+    assert.deepEqual(hostDynamic.callsOf('editor.open'), [
+      { workspaceId: 'ws-mission-board-folder', path: 'Mission Board.mission-board' }
+    ])
+    assert.equal(hostDynamic.callsOf('notifications.show').length, 0)
+    await workerOk.deactivate()
+
+    // 2) Graceful fallback path: CLI fails -> shows localized notification and returns opened: false
+    await fs.writeFile(modePath, 'fail', 'utf8')
+    const hostFail = mockHost({
+      settings: {
+        language: 'zh',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir: path.join(tmpDir, 'notes'),
+        boardWorkspaceName: '',
+        defaultAgent: '',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': { workspaces: [], truncated: false },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'notifications.show': { ok: true }
+      }
+    })
+
+    const workerFail = await mountWorker(main, { host: hostFail })
+    const failRes = await workerFail.request('board.openFullView', {})
+    assert.equal(failRes.opened, false)
+    assert.ok(failRes.message?.includes('~/.mission-board'))
+    assert.ok(failRes.message?.includes('失败'))
+    assert.equal(hostFail.callsOf('notifications.show').length, 1)
+    await workerFail.deactivate()
+  } finally {
+    if (prevCliCmd === undefined) delete process.env.ORCA_CLI_COMMAND
+    else process.env.ORCA_CLI_COMMAND = prevCliCmd
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
     await fs.rm(tmpDir, { recursive: true, force: true })
   }
 })

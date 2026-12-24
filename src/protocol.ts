@@ -1,3 +1,7 @@
+import type { LanguageSetting, UiLocale } from './i18n'
+
+export type { LanguageSetting, UiLocale }
+
 export type MissionColumnId = 'todo' | 'doing' | 'waiting' | 'testing' | 'cleanup'
 
 export type MissionSource = 'jira' | 'campaign' | 'orphan'
@@ -226,11 +230,13 @@ export interface BoardDiagnostics {
   jiraIssueCount: number
   localNoteCount: number
   notesDir: string
+  hasFolderWorkspace: boolean
   warnings: string[]
 }
 
 export interface BoardSnapshot {
   generatedAt: number
+  locale: UiLocale
   defaultAgent: string
   availableAgents: string[]
   focusMissionKey?: string

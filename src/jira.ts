@@ -3,6 +3,7 @@ import { accessSync, constants as fsConstants } from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
+import { t, type UiLocale } from './i18n.ts'
 import type { JiraIssueSummary } from './protocol'
 
 const execFileAsync = promisify(execFile)
@@ -432,6 +433,7 @@ export interface FetchJiraOptions {
   extraKeys?: string[]
   force?: boolean
   ttlMs?: number
+  locale?: UiLocale
   runCli?: OrcaCliRunner
   onError?: (msg: string) => void
 }
@@ -492,7 +494,7 @@ export async function fetchJiraSnapshot(options: FetchJiraOptions): Promise<Fetc
         connected: true,
         ...(siteUrl ? { siteUrl } : {}),
         issues: searchCache?.issues ?? [],
-        warning: 'Jira JQL 查询失败，请检查 jiraJql 配置或 Orca Jira 连接状态'
+        warning: t(options.locale ?? 'en', 'worker.jiraQueryFailed')
       }
     }
 

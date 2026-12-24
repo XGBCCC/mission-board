@@ -26,6 +26,7 @@ import {
   type PanelContext,
   type ReadonlyAtom
 } from 'orca'
+import { getColumnLabel, pickText, resolveLocale, t, type UiLocale } from './i18n'
 import type {
   BoardSnapshot,
   MissionAgent,
@@ -69,6 +70,12 @@ let panelSignal: AbortSignal | undefined
 let panelVisibleAtom: ReadonlyAtom<boolean> | null = null
 let staleWhileHidden = false
 
+function getLocale(snap?: BoardSnapshot | null): UiLocale {
+  const activeSnap = snap !== undefined ? snap : read(snapshot)
+  const navLang = typeof navigator !== 'undefined' ? navigator.language : undefined
+  return activeSnap?.locale ?? resolveLocale('auto', navLang)
+}
+
 function showNotice(text: string, tone: 'success' | 'danger' = 'success'): void {
   if (disposed) return
   set(notice, { text, tone })
@@ -97,10 +104,10 @@ function formatSessionJumpLabel(cardKey: string, agent: MissionAgent): string {
   return `${cardKey} · ${agent.repoName}${suffix}`
 }
 
-function formatPreviewText(raw: string, maxLen = 140): string {
+function formatPreviewText(raw: string, locale: UiLocale, maxLen = 140): string {
   const cleaned = (raw || '')
     .replace(/^#{1,6}\s+/gm, '')
-    .replace(/```[\s\S]*?```/g, '[代码]')
+    .replace(/```[\s\S]*?```/g, t(locale, 'drawer.codePlaceholder'))
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
@@ -153,13 +160,20 @@ async function startNewSession(
   worktreeId: string,
   repoName?: string
 ): Promise<void> {
+  const locale = getLocale()
   try {
     const res = await plugin.request('mission.newSession', { missionKey, worktreeId })
     if (!res?.ok) {
-      showNotice(res?.message || '新开会话失败', 'danger')
+      showNotice(res?.message || t(locale, 'worker.newSessionFailed'), 'danger')
       return
     }
-    showNotice(`已在 ${repoName || '目标工作区'} 新开 ${res.agent} 会话`, 'success')
+    showNotice(
+      t(locale, 'worker.newSessionStarted', {
+        repo: repoName || t(locale, 'worker.targetWorkspaceFallback'),
+        agent: res.agent
+      }),
+      'success'
+    )
     void refresh(false, true)
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err), 'danger')
@@ -167,9 +181,13 @@ async function startNewSession(
 }
 
 async function toggleShippedFromSidebar(missionKey: string, shipped: boolean): Promise<void> {
+  const locale = getLocale()
   try {
     await plugin.request('mission.toggleShipped', { missionKey, shipped })
-    showNotice(shipped ? '已标记上线' : '已取消上线标记', 'success')
+    showNotice(
+      shipped ? t(locale, 'worker.markedShippedToast') : t(locale, 'worker.unmarkedShippedToast'),
+      'success'
+    )
     await refresh(false, true)
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err), 'danger')
@@ -177,9 +195,16 @@ async function toggleShippedFromSidebar(missionKey: string, shipped: boolean): P
 }
 
 async function reopenClosedFromSidebar(missionKey: string, column: 'todo' | 'doing'): Promise<void> {
+  const locale = getLocale()
   try {
     await plugin.request('mission.moveColumn', { missionKey, column })
-    showNotice(`已将 ${missionKey} 拉回${column === 'todo' ? '待开发' : '开发中'}`, 'success')
+    showNotice(
+      t(locale, 'worker.reopenedToast', {
+        key: missionKey,
+        column: getColumnLabel(locale, column)
+      }),
+      'success'
+    )
     await refresh(false, true)
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err), 'danger')
@@ -187,13 +212,14 @@ async function reopenClosedFromSidebar(missionKey: string, column: 'todo' | 'doi
 }
 
 async function quickResumeMission(missionKey: string, worktreeId?: string): Promise<void> {
+  const locale = getLocale()
   try {
     await plugin.request('mission.resume', {
       missionKey,
       ...(worktreeId ? { worktreeId } : {}),
       launchAgent: false
     })
-    showNotice('已恢复为开发中并切换到工作区', 'success')
+    showNotice(t(locale, 'worker.resumedToast'), 'success')
     await refresh(false, true)
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err), 'danger')
@@ -201,12 +227,13 @@ async function quickResumeMission(missionKey: string, worktreeId?: string): Prom
 }
 
 async function quickLinkWorktree(worktreeId: string): Promise<void> {
+  const locale = getLocale()
   const targetKey = read(quickLinkInput).trim()
   if (!targetKey) return
   try {
     await plugin.request('mission.linkWorktree', { worktreeId, missionKey: targetKey })
     set(quickLinkInput, '')
-    showNotice(`已归并到 ${targetKey.toUpperCase()}`, 'success')
+    showNotice(t(locale, 'worker.linkedToast', { key: targetKey.toUpperCase() }), 'success')
     await refresh(false, true)
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err), 'danger')
@@ -245,6 +272,7 @@ async function sendPromptToWorktree(
   prompt: string,
   agent?: string
 ): Promise<void> {
+  const locale = getLocale()
   try {
     await plugin.request('mission.sendPrompt', {
       missionKey,
@@ -252,23 +280,24 @@ async function sendPromptToWorktree(
       ...(agent ? { agent } : {}),
       prompt
     })
-    showNotice('已发送 Prompt 到目标工作区 Agent', 'success')
+    showNotice(t(locale, 'worker.promptSentToast'), 'success')
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err), 'danger')
   }
 }
 
 async function openNoteFile(missionKey: string, createIfMissing = false): Promise<void> {
+  const locale = getLocale()
   try {
     const res = await plugin.request('mission.openNoteFile', {
       missionKey,
       createIfMissing
     })
     if (!res?.ok) {
-      showNotice(res?.message || '打开笔记文件失败', 'danger')
+      showNotice(res?.message || t(locale, 'worker.openNoteFailed'), 'danger')
       return
     }
-    showNotice(res.message || '已打开本地笔记文件', 'success')
+    showNotice(res.message || t(locale, 'worker.openedNoteFile'), 'success')
   } catch (err) {
     showNotice(err instanceof Error ? err.message : String(err), 'danger')
   }
@@ -494,6 +523,7 @@ export function setup(ctx: PanelContext): () => void {
 
 function renderCurrentMissionView(
   snap: BoardSnapshot,
+  locale: UiLocale,
   ctx: FocusContext | null,
   subTab: 'worktrees' | 'sessions' | 'notes',
   expandedWtId: string | null,
@@ -509,12 +539,36 @@ function renderCurrentMissionView(
         <Callout
           tone="neutral"
           icon="info"
-          title={ctx ? `当前工作区：${ctx.displayName || ctx.branch || '未命名'}` : '未识别到关联任务'}
+          title={
+            ctx
+              ? t(locale, 'panel.currentWorkspace', {
+                  name: ctx.displayName || ctx.branch || t(locale, 'panel.unnamedWorkspace')
+                })
+              : t(locale, 'panel.noLinkedMission.title')
+          }
         >
-          当前工作区暂未绑定到多仓任务卡片。你可以切到「全部任务」浏览或打开全宽看板进行归组。
+          {t(locale, 'panel.noLinkedMission.desc')}
         </Callout>
+        <Row gap="xs" wrap>
+          <Button
+            variant="solid"
+            tone="accent"
+            size="xs"
+            icon="layers"
+            onPress={() => void openFullBoard()}
+          >
+            {t(locale, 'panel.openFullBoard')}
+          </Button>
+          <Button
+            variant="outline"
+            size="xs"
+            onPress={() => set(viewMode, 'all')}
+          >
+            {t(locale, 'panel.view.all')}
+          </Button>
+        </Row>
         {openSessions.length > 0 ? (
-          <Card title={`开着的主会话 (${openSessions.length}) · 点即跳`}>
+          <Card title={t(locale, 'panel.openMainSessions', { count: openSessions.length })}>
             <Stack gap="xs">
               {openSessions.slice(0, 8).map(({ cardKey, agent }) => {
                 const c = snap.missions.find((m) => m.key === cardKey)
@@ -523,7 +577,13 @@ function renderCurrentMissionView(
                 )
                 const isWait = agent.state === 'waiting' || agent.state === 'blocked'
                 const isWorking = agent.state === 'working'
-                const prefix = isWait ? '待回复' : isWorking ? '执行' : wtUnread ? '未读' : '空闲'
+                const prefix = isWait
+                  ? t(locale, 'badge.waitingReply')
+                  : isWorking
+                    ? t(locale, 'badge.liveWorking')
+                    : wtUnread
+                      ? t(locale, 'badge.unreadDone')
+                      : pickText(locale, '空闲', 'Idle')
                 const tone = isWait
                   ? 'warning'
                   : isWorking
@@ -555,13 +615,16 @@ function renderCurrentMissionView(
   const mainSessions = card.agents.filter((a) => a.isMainSession)
   const shownSessions = mainSessions.slice(0, 15)
   const sessionTotal = Math.max(card.mainSessionCount, mainSessions.length)
-  const targetWtId = activeWorktree?.workspaceListId || activeWorktree?.id || card.worktrees[0]?.workspaceListId || card.worktrees[0]?.id || ''
+  const targetWtId =
+    activeWorktree?.workspaceListId ||
+    activeWorktree?.id ||
+    card.worktrees[0]?.workspaceListId ||
+    card.worktrees[0]?.id ||
+    ''
 
   const primaryWt = activeWorktree ?? card.worktrees[0]
   const headerTitle =
-    card.source === 'orphan'
-      ? primaryWt?.repoName || card.key.replace(/^WT:/, '')
-      : card.key
+    card.source === 'orphan' ? primaryWt?.repoName || card.key.replace(/^WT:/, '') : card.key
   const rawSubtitle =
     card.source === 'orphan'
       ? primaryWt?.branch || (card.title !== card.key ? card.title : '')
@@ -585,10 +648,10 @@ function renderCurrentMissionView(
         tone="accent"
         size="xs"
         icon="layers"
-        tooltip="在全宽看板中直接定位到此任务卡片"
+        tooltip={t(locale, 'panel.locateOnBoardTooltip')}
         onPress={() => void openFullBoard(card.key)}
       >
-        看板定位
+        {t(locale, 'panel.locateOnBoard')}
       </Button>
       {targetWtId ? (
         <Button
@@ -596,10 +659,12 @@ function renderCurrentMissionView(
           tone="accent"
           size="xs"
           icon="add"
-          tooltip={`用默认 Agent 在 ${primaryWt?.repoName || '当前工作区'} 新开干净会话`}
+          tooltip={t(locale, 'panel.newSessionTooltip', {
+            repo: primaryWt?.repoName || t(locale, 'worker.currentWorkspaceFallback')
+          })}
           onPress={() => void startNewSession(card.key, targetWtId, primaryWt?.repoName)}
         >
-          新会话
+          {t(locale, 'drawer.newSession')}
         </Button>
       ) : null}
       {card.column === 'waiting' ? (
@@ -608,10 +673,10 @@ function renderCurrentMissionView(
           tone="warning"
           size="xs"
           icon="play"
-          tooltip="解除等后端挂起状态并恢复为开发中"
+          tooltip={t(locale, 'panel.resumeTooltip')}
           onPress={() => void quickResumeMission(card.key, targetWtId || undefined)}
         >
-          唤醒续做
+          {t(locale, 'panel.resumeAction')}
         </Button>
       ) : null}
       {card.source !== 'orphan' ? (
@@ -622,7 +687,7 @@ function renderCurrentMissionView(
           icon="check"
           onPress={() => void toggleShippedFromSidebar(card.key, !card.shippedMarked)}
         >
-          {card.shippedMarked ? '已上线 ✓' : '标已上线'}
+          {card.shippedMarked ? t(locale, 'drawer.unmarkShipped') : t(locale, 'drawer.markShipped')}
         </Button>
       ) : null}
       {card.jiraUrl ? (
@@ -632,7 +697,7 @@ function renderCurrentMissionView(
           icon="link"
           onPress={() => void shell.openExternal(card.jiraUrl)}
         >
-          Jira
+          {t(locale, 'drawer.openJira')}
         </Button>
       ) : null}
       {card.docUrl ? (
@@ -642,7 +707,7 @@ function renderCurrentMissionView(
           icon="file-text"
           onPress={() => void shell.openExternal(card.docUrl)}
         >
-          PRD
+          {t(locale, 'drawer.openPrd')}
         </Button>
       ) : null}
       {card.hasLocalNote ? (
@@ -650,10 +715,10 @@ function renderCurrentMissionView(
           variant="outline"
           size="xs"
           icon="file"
-          tooltip="打开本地 Markdown 笔记文件"
+          tooltip={pickText(locale, '打开本地 Markdown 笔记文件', 'Open local Markdown note file')}
           onPress={() => void openNoteFile(card.key, false)}
         >
-          笔记 .md
+          {pickText(locale, '笔记 .md', 'Note .md')}
         </Button>
       ) : null}
     </Row>
@@ -667,13 +732,19 @@ function renderCurrentMissionView(
             {hasStatusBadges ? (
               <Row gap="xs" wrap>
                 {card.jiraClosedWorkPending ? (
-                  <Badge tone="warning">{`Jira ${card.issueStatus} · 未合主干`}</Badge>
+                  <Badge tone="warning">
+                    {t(locale, 'badge.jiraClosedPending', { status: card.issueStatus })}
+                  </Badge>
                 ) : card.issueStatus ? (
                   <Badge>{card.issueStatus}</Badge>
                 ) : null}
-                {card.shippedMarked ? <Badge tone="success">已上线</Badge> : null}
+                {card.shippedMarked ? (
+                  <Badge tone="success">{t(locale, 'badge.shipped')}</Badge>
+                ) : null}
                 {card.handoff?.blockedBy ? (
-                  <Badge tone="warning">等：{card.handoff.blockedBy}</Badge>
+                  <Badge tone="warning">
+                    {t(locale, 'badge.blockedBy', { reason: card.handoff.blockedBy })}
+                  </Badge>
                 ) : null}
               </Row>
             ) : null}
@@ -700,10 +771,12 @@ function renderCurrentMissionView(
                   tone="accent"
                   size="xs"
                   icon="add"
-                  tooltip={`用默认 Agent 在 ${primaryWt?.repoName || '当前工作区'} 新开干净会话`}
+                  tooltip={t(locale, 'panel.newSessionTooltip', {
+                    repo: primaryWt?.repoName || t(locale, 'worker.currentWorkspaceFallback')
+                  })}
                   onPress={() => void startNewSession(card.key, targetWtId, primaryWt?.repoName)}
                 >
-                  新会话
+                  {t(locale, 'drawer.newSession')}
                 </Button>
               ) : null}
               <Button
@@ -711,19 +784,19 @@ function renderCurrentMissionView(
                 tone="accent"
                 size="xs"
                 icon="layers"
-                tooltip="在全宽看板中直接定位到此任务卡片"
+                tooltip={t(locale, 'panel.locateOnBoardTooltip')}
                 onPress={() => void openFullBoard(card.key)}
               >
-                看板定位
+                {t(locale, 'panel.locateOnBoard')}
               </Button>
             </Row>
           </Row>
           {primaryWt ? (
             <Row gap="xs" align="center">
               <Input
-                label="归并到 Jira 或战役"
+                label={t(locale, 'panel.quickLinkLabel')}
                 labelHidden
-                placeholder="输入 Jira Key / 战役名归并…"
+                placeholder={t(locale, 'panel.quickLinkPlaceholder')}
                 value={linkDraft}
                 onChange={(v) => set(quickLinkInput, v)}
                 onSubmit={() => void quickLinkWorktree(primaryWt.id)}
@@ -735,7 +808,7 @@ function renderCurrentMissionView(
                 disabled={!linkDraft.trim()}
                 onPress={() => void quickLinkWorktree(primaryWt.id)}
               >
-                归并
+                {t(locale, 'panel.quickLinkAction')}
               </Button>
             </Row>
           ) : null}
@@ -743,13 +816,13 @@ function renderCurrentMissionView(
       )}
 
       <Tabs
-        label="当前任务详情"
+        label={t(locale, 'panel.detailTabsLabel')}
         value={subTab}
         onChange={(v) => set(currentSubTab, v as 'worktrees' | 'sessions' | 'notes')}
       >
-        <Tab value="worktrees" label={`多仓 (${card.worktrees.length})`} />
-        <Tab value="sessions" label={`主会话 (${sessionTotal})`} />
-        <Tab value="notes" label={`笔记/Prompt (${card.promptBlocks.length})`} />
+        <Tab value="worktrees" label={t(locale, 'panel.subtab.worktrees', { count: card.worktrees.length })} />
+        <Tab value="sessions" label={t(locale, 'panel.subtab.sessions', { count: sessionTotal })} />
+        <Tab value="notes" label={t(locale, 'panel.subtab.notes', { count: card.promptBlocks.length })} />
       </Tabs>
 
       {subTab === 'worktrees' ? (
@@ -757,8 +830,8 @@ function renderCurrentMissionView(
           {card.worktrees.length === 0 ? (
             <EmptyState
               icon="branch"
-              title="暂无关联工作区"
-              description="打开全宽看板按仓库规范新增 Worktree。"
+              title={t(locale, 'panel.emptyWorktrees.title')}
+              description={t(locale, 'panel.emptyWorktrees.desc')}
             />
           ) : (
             card.worktrees.map((wt) => {
@@ -771,7 +844,7 @@ function renderCurrentMissionView(
               const plainTerms = wt.plainTerminals ?? []
               return (
                 <Card
-                  title={isCur ? `● ${wt.repoName}（当前）` : wt.repoName}
+                  title={isCur ? t(locale, 'panel.currentRepoTitle', { repo: wt.repoName }) : wt.repoName}
                   description={wt.branch || wt.path}
                 >
                   <Stack gap="xs">
@@ -784,21 +857,21 @@ function renderCurrentMissionView(
                           icon="branch"
                           onPress={() => void openWorktree(wt.workspaceListId || wt.id)}
                         >
-                          切换到此仓
+                          {t(locale, 'drawer.switchWorktree')}
                         </Button>
                       ) : (
-                        <Badge tone="success">当前所在</Badge>
+                        <Badge tone="success">{t(locale, 'badge.currentWorktree')}</Badge>
                       )}
                       <Button
                         variant="outline"
                         size="xs"
                         icon="add"
-                        tooltip={`用默认 Agent 在 ${wt.repoName} 新开干净会话`}
+                        tooltip={t(locale, 'panel.newSessionTooltip', { repo: wt.repoName })}
                         onPress={() =>
                           void startNewSession(card.key, wt.workspaceListId || wt.id, wt.repoName)
                         }
                       >
-                        新会话
+                        {t(locale, 'drawer.newSession')}
                       </Button>
                       {gs?.checked ? (
                         <>
@@ -809,7 +882,7 @@ function renderCurrentMissionView(
                               size="xs"
                               onPress={() => void toggleGitDetail(wt.id)}
                             >
-                              已合主分支
+                              {t(locale, 'badge.mergedMain')}
                             </Button>
                           ) : gs.noOwnCommitsBaseRef ? (
                             <Button
@@ -817,17 +890,21 @@ function renderCurrentMissionView(
                               size="xs"
                               onPress={() => void toggleGitDetail(wt.id)}
                             >
-                              尚无新提交
+                              {t(locale, 'badge.noOwnCommits')}
                             </Button>
                           ) : (
                             <Button
                               variant="outline"
                               tone="warning"
                               size="xs"
-                              tooltip="点击查看尚未合入主分支的 commit 列表"
+                              tooltip={pickText(
+                                locale,
+                                '点击查看尚未合入主分支的 commit 列表',
+                                'Click to inspect commits not yet merged into main'
+                              )}
                               onPress={() => void toggleGitDetail(wt.id)}
                             >
-                              未合主分支
+                              {t(locale, 'badge.unmergedMain')}
                             </Button>
                           )}
                           {gs.mergedToDevelop ? (
@@ -835,10 +912,14 @@ function renderCurrentMissionView(
                               variant="outline"
                               tone={gs.mergedToMainRef ? 'neutral' : 'warning'}
                               size="xs"
-                              tooltip="点击查看 develop 合入与提交详情"
+                              tooltip={pickText(
+                                locale,
+                                '点击查看 develop 合入与提交详情',
+                                'Click to inspect develop merge & commit details'
+                              )}
                               onPress={() => void toggleGitDetail(wt.id)}
                             >
-                              已合 develop
+                              {t(locale, 'badge.mergedDevelop')}
                             </Button>
                           ) : null}
                           {gs.dirtyCount > 0 ? (
@@ -846,10 +927,14 @@ function renderCurrentMissionView(
                               variant="solid"
                               tone="danger"
                               size="xs"
-                              tooltip="点击直接在 Orca 打开未提交文件的 Diff"
+                              tooltip={pickText(
+                                locale,
+                                '点击直接在 Orca 打开未提交文件的 Diff',
+                                'Open uncommitted file diffs directly in Orca'
+                              )}
                               onPress={() => void openWorktreeChanges(wt.id)}
                             >
-                              未提交 {gs.dirtyCount}
+                              {t(locale, 'badge.dirtyCount', { count: gs.dirtyCount })}
                             </Button>
                           ) : null}
                           {gs.unpushedCount > 0 ? (
@@ -857,10 +942,14 @@ function renderCurrentMissionView(
                               variant="outline"
                               tone="warning"
                               size="xs"
-                              tooltip="点击查看未推送的 commit"
+                              tooltip={pickText(
+                                locale,
+                                '点击查看未推送的 commit',
+                                'Click to inspect unpushed commits'
+                              )}
                               onPress={() => void toggleGitDetail(wt.id)}
                             >
-                              未推送 {gs.unpushedCount}
+                              {t(locale, 'badge.unpushedCount', { count: gs.unpushedCount })}
                             </Button>
                           ) : null}
                         </>
@@ -868,15 +957,17 @@ function renderCurrentMissionView(
                     </Row>
                     {expandedWtId === wt.id ? (
                       loadingGitId === wt.id ? (
-                        <Spinner label="读取 Git 提交记录…" />
+                        <Spinner label={t(locale, 'panel.gitLoading')} />
                       ) : detailMap[wt.id] ? (
                         <Stack gap="xs">
                           <Separator />
                           {detailMap[wt.id].unmergedCommits.length > 0 ? (
                             <Stack gap="xs">
                               <Text size="xs" weight="semibold">
-                                未合入 {detailMap[wt.id].mainRef} 的提交（
-                                {detailMap[wt.id].unmergedCommits.length}）
+                                {t(locale, 'panel.gitUnmergedCommits', {
+                                  mainRef: detailMap[wt.id].mainRef,
+                                  count: detailMap[wt.id].unmergedCommits.length
+                                })}
                               </Text>
                               {detailMap[wt.id].unmergedCommits.slice(0, 8).map((c) => (
                                 <Text size="xs" muted>
@@ -886,13 +977,17 @@ function renderCurrentMissionView(
                             </Stack>
                           ) : (
                             <Text size="xs" muted>
-                              相对 {detailMap[wt.id].mainRef} 暂无未合入的独立提交。
+                              {t(locale, 'panel.gitNoUnmergedCommits', {
+                                mainRef: detailMap[wt.id].mainRef
+                              })}
                             </Text>
                           )}
                           {detailMap[wt.id].unpushedCommits.length > 0 ? (
                             <Stack gap="xs">
                               <Text size="xs" weight="semibold">
-                                未推送提交（{detailMap[wt.id].unpushedCommits.length}）
+                                {t(locale, 'panel.gitUnpushedCommits', {
+                                  count: detailMap[wt.id].unpushedCommits.length
+                                })}
                               </Text>
                               {detailMap[wt.id].unpushedCommits.slice(0, 8).map((c) => (
                                 <Text size="xs" muted>
@@ -903,21 +998,25 @@ function renderCurrentMissionView(
                           ) : null}
                           {detailMap[wt.id].developMergeLine ? (
                             <Text size="xs" muted>
-                              develop 合入：{detailMap[wt.id].developMergeLine}
+                              {t(locale, 'panel.gitDevelopMerge', {
+                                line: detailMap[wt.id].developMergeLine
+                              })}
                             </Text>
                           ) : null}
                           {detailMap[wt.id].dirtyFiles.length > 0 ? (
                             <Stack gap="xs">
                               <Row justify="between">
                                 <Text size="xs" weight="semibold">
-                                  未提交文件（{detailMap[wt.id].dirtyFiles.length}）
+                                  {t(locale, 'panel.gitDirtyFiles', {
+                                    count: detailMap[wt.id].dirtyFiles.length
+                                  })}
                                 </Text>
                                 <Button
                                   variant="ghost"
                                   size="xs"
                                   onPress={() => void openWorktreeChanges(wt.id)}
                                 >
-                                  打开全部 Diff
+                                  {t(locale, 'drawer.openAllDiffs')}
                                 </Button>
                               </Row>
                               {detailMap[wt.id].dirtyFiles.slice(0, 8).map((f) => (
@@ -940,7 +1039,11 @@ function renderCurrentMissionView(
                         {wtOpenAgents.map((a) => {
                           const isWorking = a.state === 'working'
                           const isWait = a.state === 'waiting' || a.state === 'blocked'
-                          const prefix = isWait ? '待回复' : isWorking ? '执行' : 'Agent'
+                          const prefix = isWait
+                            ? t(locale, 'badge.waitingReply')
+                            : isWorking
+                              ? t(locale, 'badge.liveWorking')
+                              : 'Agent'
                           return (
                             <Button
                               variant="outline"
@@ -954,22 +1057,22 @@ function renderCurrentMissionView(
                             </Button>
                           )
                         })}
-                        {plainTerms.map((t) => (
+                        {plainTerms.map((term) => (
                           <Button
                             variant="outline"
                             tone="neutral"
                             size="xs"
                             icon="terminal"
-                            tooltip={`${label} · ${t.title}`}
+                            tooltip={`${label} · ${term.title}`}
                             onPress={() =>
                               void focusPlainTerminal(
                                 wt.workspaceListId || wt.id,
-                                t.handle,
-                                t.terminalId
+                                term.handle,
+                                term.terminalId
                               )
                             }
                           >
-                            {`终端: ${t.title}`}
+                            {t(locale, 'drawer.plainTerminal', { title: term.title })}
                           </Button>
                         ))}
                       </Row>
@@ -988,14 +1091,22 @@ function renderCurrentMissionView(
               tone="accent"
               size="xs"
               icon="add"
-              tooltip={`在 ${primaryWt?.repoName || '目标工作区'} 新开干净 Agent 会话`}
+              tooltip={t(locale, 'panel.newSessionTooltip', {
+                repo: primaryWt?.repoName || t(locale, 'worker.targetWorkspaceFallback')
+              })}
               onPress={() => void startNewSession(card.key, targetWtId, primaryWt?.repoName)}
             >
-              {primaryWt ? `在 ${primaryWt.repoName} 新开会话` : '新开会话'}
+              {primaryWt
+                ? t(locale, 'panel.newSessionInRepo', { repo: primaryWt.repoName })
+                : t(locale, 'drawer.startNewSession')}
             </Button>
           ) : null}
           {shownSessions.length === 0 ? (
-            <EmptyState icon="agent" title="暂无主会话" description="该任务下还没有记录的主会话。" />
+            <EmptyState
+              icon="agent"
+              title={t(locale, 'panel.emptySessions.title')}
+              description={t(locale, 'panel.emptySessions.desc')}
+            />
           ) : (
             <>
               {shownSessions.map((a) => {
@@ -1003,13 +1114,13 @@ function renderCurrentMissionView(
                 const isWorking = a.state === 'working'
                 const isWait = a.state === 'waiting' || a.state === 'blocked'
                 const stateText = isWorking
-                  ? '执行中'
+                  ? t(locale, 'badge.liveWorking')
                   : isWait
-                    ? '待回复'
+                    ? t(locale, 'badge.waitingReply')
                     : isOpen
-                      ? '已打开·空闲'
-                      : '历史'
-                const preview = formatPreviewText(a.lastMessage, 140)
+                      ? t(locale, 'badge.openIdle')
+                      : t(locale, 'badge.history')
+                const preview = formatPreviewText(a.lastMessage, locale, 140)
                 return (
                   <Card
                     title={`${a.agent} · ${a.repoName} (${formatShortTime(a.updatedAt)})`}
@@ -1030,7 +1141,9 @@ function renderCurrentMissionView(
                           icon="terminal"
                           onPress={() => void focusAgent(a)}
                         >
-                          {a.terminalHandle || a.terminalId ? '定位终端' : '恢复会话'}
+                          {a.terminalHandle || a.terminalId
+                            ? t(locale, 'drawer.focusTerminal')
+                            : t(locale, 'drawer.resumeSession')}
                         </Button>
                       </Row>
                       {preview ? (
@@ -1044,7 +1157,10 @@ function renderCurrentMissionView(
               })}
               {sessionTotal > shownSessions.length ? (
                 <Text muted size="xs">
-                  {`仅展示最近 ${shownSessions.length} 条，共 ${sessionTotal} 条（可在全宽看板查看完整列表）`}
+                  {t(locale, 'panel.sessionsTruncated', {
+                    shown: shownSessions.length,
+                    total: sessionTotal
+                  })}
                 </Text>
               ) : null}
             </>
@@ -1058,10 +1174,14 @@ function renderCurrentMissionView(
               tone="accent"
               size="xs"
               icon="edit"
-              tooltip="在全宽看板中直接编辑本地笔记、PRD 链接与 Prompt 块"
+              tooltip={pickText(
+                locale,
+                '在全宽看板中直接编辑本地笔记、PRD 链接与 Prompt 块',
+                'Edit local notes, PRD link, and prompt blocks in the full board'
+              )}
               onPress={() => void openFullBoard(card.key)}
             >
-              在全宽看板中编辑笔记
+              {t(locale, 'panel.editNotesOnBoard')}
             </Button>
             {card.hasLocalNote ? (
               <Button
@@ -1070,35 +1190,59 @@ function renderCurrentMissionView(
                 icon="file-text"
                 onPress={() => void openNoteFile(card.key, false)}
               >
-                打开 .md
+                {t(locale, 'drawer.openNoteFile')}
               </Button>
             ) : null}
           </Row>
           {card.handoff ? (
-            <Callout tone="warning" title="挂起断点快照">
+            <Callout tone="warning" title={pickText(locale, '挂起断点快照', 'Parked Handoff')}>
               {[
-                card.handoff.blockedBy ? `等：${card.handoff.blockedBy}` : '',
-                card.handoff.summary ? `进度：${card.handoff.summary}` : '',
-                card.handoff.mocked ? `Mock：${card.handoff.mocked}` : '',
-                card.handoff.nextStep ? `下一步：${card.handoff.nextStep}` : ''
+                card.handoff.blockedBy
+                  ? pickText(
+                      locale,
+                      `等：${card.handoff.blockedBy}`,
+                      `Blocked by: ${card.handoff.blockedBy}`
+                    )
+                  : '',
+                card.handoff.summary
+                  ? pickText(
+                      locale,
+                      `进度：${card.handoff.summary}`,
+                      `Progress: ${card.handoff.summary}`
+                    )
+                  : '',
+                card.handoff.mocked ? `Mock: ${card.handoff.mocked}` : '',
+                card.handoff.nextStep
+                  ? pickText(
+                      locale,
+                      `下一步：${card.handoff.nextStep}`,
+                      `Next: ${card.handoff.nextStep}`
+                    )
+                  : ''
               ]
                 .filter(Boolean)
                 .join('\n')}
             </Callout>
           ) : null}
           {card.issueDescription ? (
-            <Collapsible title="Jira 需求描述">
+            <Collapsible title={pickText(locale, 'Jira 需求描述', 'Jira Description')}>
               <Text size="xs">{card.issueDescription.slice(0, 600)}</Text>
             </Collapsible>
           ) : null}
           {card.notes ? (
-            <Card title="本地笔记预览" description={card.noteFileName || undefined}>
+            <Card
+              title={pickText(locale, '本地笔记预览', 'Local Notes Preview')}
+              description={card.noteFileName || undefined}
+            >
               <Text size="xs">{card.notes.slice(0, 600)}</Text>
             </Card>
           ) : null}
           {card.promptBlocks.length > 0 ? (
             card.promptBlocks.map((p, idx) => (
-              <Card title={p.title || `预设 Prompt #${idx + 1}`} description={p.preview}>
+              <Card
+                title={p.title || pickText(locale, `预设 Prompt #${idx + 1}`, `Prompt #${idx + 1}`)}
+                description={p.preview}
+              >
                 <Stack gap="xs">
                   <Code block>{p.content.slice(0, 420)}</Code>
                   {targetWtId ? (
@@ -1116,7 +1260,7 @@ function renderCurrentMissionView(
                         )
                       }
                     >
-                      发送到当前工作区 Agent
+                      {t(locale, 'panel.sendPromptToCurrent')}
                     </Button>
                   ) : null}
                 </Stack>
@@ -1125,8 +1269,8 @@ function renderCurrentMissionView(
           ) : !card.notes && !card.handoff && !card.issueDescription ? (
             <EmptyState
               icon="file-text"
-              title="暂无本地笔记或断点"
-              description="点击上方按钮打开全宽看板，即可直接编辑任务笔记、PRD 链接和预设 Prompt 块。"
+              title={t(locale, 'panel.emptyNotes.title')}
+              description={t(locale, 'panel.emptyNotes.desc')}
             />
           ) : null}
         </Stack>
@@ -1146,6 +1290,7 @@ export default function Panel() {
   }
 
   const snap = read(snapshot)
+  const locale = getLocale(snap)
   const isLoading = read(loading)
   const ctx = read(focusCtx)
   const mode = read(viewMode)
@@ -1161,7 +1306,9 @@ export default function Panel() {
   const closedSearchMatches =
     snap && q.trim()
       ? (snap.closedIssues ?? [])
-          .filter((n) => `${n.key} ${n.summary} ${n.status}`.toLowerCase().includes(q.trim().toLowerCase()))
+          .filter((n) =>
+            `${n.key} ${n.summary} ${n.status}`.toLowerCase().includes(q.trim().toLowerCase())
+          )
           .slice(0, 5)
       : []
   const openSessions = snap ? getOpenSessions(snap.missions) : []
@@ -1173,26 +1320,26 @@ export default function Panel() {
     <Stack gap="sm">
       <Row gap="xs" justify="between" align="center">
         <Tabs
-          label="侧边栏模式"
+          label={t(locale, 'panel.viewLabel')}
           value={mode}
           onChange={(v) => set(viewMode, v as 'current' | 'all')}
         >
-          <Tab value="current" label="当前任务" />
-          <Tab value="all" label="全部任务" />
+          <Tab value="current" label={t(locale, 'panel.view.current')} />
+          <Tab value="all" label={t(locale, 'panel.view.all')} />
         </Tabs>
         <Row gap="xs" align="center">
           <IconButton
             icon="refresh"
-            label="刷新"
-            tooltip="立即刷新数据"
+            label={t(locale, 'panel.refresh')}
+            tooltip={pickText(locale, '立即刷新数据', 'Refresh snapshot now')}
             variant="ghost"
             size="xs"
             onPress={() => void refresh(true)}
           />
           <IconButton
             icon="layers"
-            label="打开全宽看板"
-            tooltip="打开全宽看板 (⌘⇧B)"
+            label={t(locale, 'panel.openFullBoard')}
+            tooltip={`${t(locale, 'panel.openFullBoard')} (⌘⇧B)`}
             variant="ghost"
             size="xs"
             onPress={() => void openFullBoard()}
@@ -1207,48 +1354,62 @@ export default function Panel() {
       ) : null}
 
       {isLoading && !snap ? (
-        <Spinner label="加载任务看板…" />
+        <Spinner label={t(locale, 'board.loading')} />
       ) : !snap ? (
-        <EmptyState icon="layers" title="暂无数据" description="点击右上角刷新重新加载。" />
+        <EmptyState
+          icon="layers"
+          title={pickText(locale, '暂无数据', 'No data yet')}
+          description={pickText(locale, '点击右上角刷新重新加载。', 'Click refresh above to retry.')}
+        />
       ) : mode === 'current' ? (
-        renderCurrentMissionView(snap, ctx, subTab, expandedWtId, detailMap, loadingGitId)
+        renderCurrentMissionView(snap, locale, ctx, subTab, expandedWtId, detailMap, loadingGitId)
       ) : (
         <Stack gap="sm">
           <Input
-            label="搜索任务"
+            label={t(locale, 'panel.searchLabel')}
             labelHidden
             type="search"
-            placeholder="搜 Jira Key / 仓库 / 分支 / 会话…"
+            placeholder={t(locale, 'panel.searchPlaceholder')}
             value={q}
             onChange={(v) => set(search, v)}
           />
 
           <Tabs
-            label="任务筛选"
+            label={pickText(locale, '任务筛选', 'Mission filter')}
             value={activeTab}
-            onChange={(v) =>
-              set(allTab, v as 'live' | 'focus' | 'waiting' | 'cleanup' | 'all')
-            }
+            onChange={(v) => set(allTab, v as 'live' | 'focus' | 'waiting' | 'cleanup' | 'all')}
           >
-            <Tab value="focus" label="焦点" />
+            <Tab value="focus" label={t(locale, 'panel.tab.focus')} />
             <Tab
               value="live"
-              label={snap.stats.openAgents > 0 ? `会话 (${snap.stats.openAgents})` : '会话'}
+              label={
+                snap.stats.openAgents > 0
+                  ? `${t(locale, 'panel.tab.live')} (${snap.stats.openAgents})`
+                  : t(locale, 'panel.tab.live')
+              }
             />
             <Tab
               value="waiting"
-              label={snap.stats.waiting > 0 ? `等后端 (${snap.stats.waiting})` : '等后端'}
+              label={
+                snap.stats.waiting > 0
+                  ? `${t(locale, 'panel.tab.waiting')} (${snap.stats.waiting})`
+                  : t(locale, 'panel.tab.waiting')
+              }
             />
             <Tab
               value="cleanup"
-              label={snap.stats.cleanup > 0 ? `待清 (${snap.stats.cleanup})` : '待清'}
+              label={
+                snap.stats.cleanup > 0
+                  ? `${t(locale, 'panel.tab.cleanup')} (${snap.stats.cleanup})`
+                  : t(locale, 'panel.tab.cleanup')
+              }
             />
-            <Tab value="all" label="全部" />
+            <Tab value="all" label={t(locale, 'panel.tab.all')} />
           </Tabs>
 
           {openSessions.length > 0 && !q.trim() && (activeTab === 'focus' || activeTab === 'live') ? (
             <Collapsible
-              title={`开着的主会话 (${openSessions.length}) · 点即跳`}
+              title={t(locale, 'panel.openMainSessions', { count: openSessions.length })}
               defaultOpen={hasWaitingSession}
             >
               <Stack gap="xs">
@@ -1259,7 +1420,13 @@ export default function Panel() {
                   )
                   const isWait = agent.state === 'waiting' || agent.state === 'blocked'
                   const isWorking = agent.state === 'working'
-                  const prefix = isWait ? '待回复' : isWorking ? '执行' : wtUnread ? '未读' : '空闲'
+                  const prefix = isWait
+                    ? t(locale, 'badge.waitingReply')
+                    : isWorking
+                      ? t(locale, 'badge.liveWorking')
+                      : wtUnread
+                        ? t(locale, 'badge.unreadDone')
+                        : pickText(locale, '空闲', 'Idle')
                   const tone = isWait
                     ? 'warning'
                     : isWorking
@@ -1285,17 +1452,37 @@ export default function Panel() {
           ) : null}
 
           {cards.length === 0 && closedSearchMatches.length === 0 ? (
-            <EmptyState
-              icon="layers"
-              title="当前筛选无任务"
-              description="可切换筛选条件，或使用右上角按钮 / ⌘⇧B 打开全宽看板。"
-            />
+            <Stack gap="xs">
+              <EmptyState
+                icon="layers"
+                title={pickText(locale, '当前筛选无任务', 'No missions match this filter')}
+                description={pickText(
+                  locale,
+                  '可切换筛选条件，或打开全宽看板新建自定义任务。',
+                  'Try another filter or open the full board to create a custom mission.'
+                )}
+              />
+              <Button
+                variant="outline"
+                tone="accent"
+                size="xs"
+                icon="layers"
+                onPress={() => void openFullBoard()}
+              >
+                {t(locale, 'panel.openFullBoard')}
+              </Button>
+            </Stack>
           ) : (
             <Stack gap="xs">
               {cards.slice(0, 25).map((card) => {
                 const openAgent = pickPrimaryOpenAgent(card)
                 const firstWt = card.worktrees[0]
-                const cleanProgress = formatPreviewText(card.latestProgress, 100)
+                const cleanProgress = formatPreviewText(card.latestProgress, locale, 100)
+                const fallbackDesc = pickText(
+                  locale,
+                  `${card.worktrees.length} 仓 · 主会话 ${card.mainSessionCount}`,
+                  `${card.worktrees.length} ${card.worktrees.length === 1 ? 'repo' : 'repos'} · ${card.mainSessionCount} ${card.mainSessionCount === 1 ? 'session' : 'sessions'}`
+                )
                 return (
                   <Card
                     title={
@@ -1303,10 +1490,7 @@ export default function Panel() {
                         ? `${card.key} · ${card.title}`
                         : card.key
                     }
-                    description={
-                      cleanProgress ||
-                      `${card.worktrees.length} 仓 · 主会话 ${card.mainSessionCount}`
-                    }
+                    description={cleanProgress || fallbackDesc}
                   >
                     <Stack gap="xs">
                       <Row gap="xs" wrap>
@@ -1331,12 +1515,24 @@ export default function Panel() {
                             onPress={() => void focusAgent(openAgent)}
                           >
                             {openAgent.state === 'waiting' || openAgent.state === 'blocked'
-                              ? '待回复 · 直达'
+                              ? pickText(locale, '待回复 · 直达', 'Needs Reply · Focus')
                               : openAgent.state === 'working'
-                                ? `执行中 · 直达 (${formatShortTime(openAgent.updatedAt)})`
+                                ? pickText(
+                                    locale,
+                                    `执行中 · 直达 (${formatShortTime(openAgent.updatedAt)})`,
+                                    `Working · Focus (${formatShortTime(openAgent.updatedAt)})`
+                                  )
                                 : card.unreadDoneAgentCount > 0
-                                  ? `未读 · 直达 (${formatShortTime(openAgent.updatedAt)})`
-                                  : `空闲会话 · 直达 (${formatShortTime(openAgent.updatedAt)})`}
+                                  ? pickText(
+                                      locale,
+                                      `未读 · 直达 (${formatShortTime(openAgent.updatedAt)})`,
+                                      `Unread · Focus (${formatShortTime(openAgent.updatedAt)})`
+                                    )
+                                  : pickText(
+                                      locale,
+                                      `空闲会话 · 直达 (${formatShortTime(openAgent.updatedAt)})`,
+                                      `Idle · Focus (${formatShortTime(openAgent.updatedAt)})`
+                                    )}
                           </Button>
                         ) : null}
                         {firstWt ? (
@@ -1357,7 +1553,7 @@ export default function Panel() {
                             tone="accent"
                             size="xs"
                             icon="add"
-                            tooltip={`用默认 Agent 在 ${firstWt.repoName} 新开干净会话`}
+                            tooltip={t(locale, 'panel.newSessionTooltip', { repo: firstWt.repoName })}
                             onPress={() =>
                               void startNewSession(
                                 card.key,
@@ -1366,7 +1562,7 @@ export default function Panel() {
                               )
                             }
                           >
-                            新会话
+                            {t(locale, 'drawer.newSession')}
                           </Button>
                         ) : card.worktrees.length > 1 ? (
                           <Button
@@ -1374,21 +1570,33 @@ export default function Panel() {
                             tone="accent"
                             size="xs"
                             icon="add"
-                            tooltip={`此任务关联 ${card.worktrees.length} 个工作区，在全宽看板中选择目标仓与 Agent 新开会话`}
+                            tooltip={pickText(
+                              locale,
+                              `此任务关联 ${card.worktrees.length} 个工作区，在全宽看板中选择目标仓与 Agent 新开会话`,
+                              `Linked to ${card.worktrees.length} worktrees; open board to pick repo & agent`
+                            )}
                             onPress={() => void openFullBoard(card.key, true)}
                           >
-                            新会话
+                            {t(locale, 'drawer.newSession')}
                           </Button>
                         ) : null}
                         {card.jiraClosedWorkPending ? (
-                          <Badge tone="warning">{`Jira ${card.issueStatus} · 未合主干`}</Badge>
+                          <Badge tone="warning">
+                            {t(locale, 'badge.jiraClosedPending', { status: card.issueStatus })}
+                          </Badge>
                         ) : card.issueStatus ? (
                           <Badge>{card.issueStatus}</Badge>
                         ) : null}
                       </Row>
 
                       {card.worktrees.length > 1 ? (
-                        <Collapsible title={`其余 ${card.worktrees.length - 1} 个仓库工作区`}>
+                        <Collapsible
+                          title={pickText(
+                            locale,
+                            `其余 ${card.worktrees.length - 1} 个仓库工作区`,
+                            `${card.worktrees.length - 1} more worktree(s)`
+                          )}
+                        >
                           <Stack gap="xs">
                             {card.worktrees.slice(1).map((wt) => (
                               <Button
@@ -1409,8 +1617,16 @@ export default function Panel() {
               })}
               {closedSearchMatches.length > 0 ? (
                 <Card
-                  title={`已关闭 Jira 任务 (${closedSearchMatches.length})`}
-                  description="若仍有未完成的本地收尾工作，可直接拉回看板继续跟进"
+                  title={pickText(
+                    locale,
+                    `已关闭 Jira 任务 (${closedSearchMatches.length})`,
+                    `Closed Jira Issues (${closedSearchMatches.length})`
+                  )}
+                  description={pickText(
+                    locale,
+                    '若仍有未完成的本地收尾工作，可直接拉回看板继续跟进',
+                    'Reopen into active columns if local work is still in progress'
+                  )}
                 >
                   <Stack gap="xs">
                     {closedSearchMatches.map((note) => (
@@ -1432,7 +1648,7 @@ export default function Panel() {
                           size="xs"
                           onPress={() => void reopenClosedFromSidebar(note.key, 'todo')}
                         >
-                          拉回待开发
+                          {t(locale, 'board.reopenTodo')}
                         </Button>
                       </Row>
                     ))}

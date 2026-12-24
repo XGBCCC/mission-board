@@ -1,3 +1,12 @@
+import {
+  formatRelativeTime,
+  getColumnLabel,
+  getColumnsMeta,
+  pickText,
+  resolveLocale,
+  t,
+  type UiLocale
+} from './i18n'
 import { buildNewSessionContextPrompt } from './prompts'
 import type {
   BoardSnapshot,
@@ -8,16 +17,9 @@ import type {
   WorktreeGitDetail
 } from './protocol'
 
-const COLUMNS: { id: MissionColumnId; label: string; hint: string; accent: string }[] = [
-  { id: 'todo', label: '待开发', hint: 'Jira 待办 / 未开仓任务', accent: '#788296' },
-  { id: 'doing', label: '开发中', hint: '活跃工作区与多仓战役', accent: '#3b82f6' },
-  { id: 'waiting', label: '等后端 / 挂起', hint: '仅显示看板内手动挂起的任务', accent: '#d97706' },
-  { id: 'testing', label: '联调 / 测试中', hint: '联调、待测与 Review', accent: '#0891b2' },
-  { id: 'cleanup', label: '待清理', hint: '已合主干 / 标已上线 / 已废弃', accent: '#dc2626' }
-]
-
 const FALLBACK_AGENTS = ['claude', 'codex', 'antigravity']
 const PREFS_STORAGE_KEY = 'mission-board.ui-prefs.v1'
+const ONBOARDING_DISMISSED_KEY = 'mission-board.onboarding-dismissed.v1'
 
 type QuickFilter = 'all' | 'with-wt' | 'live-agent' | 'waiting'
 
@@ -50,7 +52,10 @@ interface UiState {
   noteDraft: NoteDraft | null
   showSubWorkers: boolean
   showConventionsModal: boolean
-  showCampaignModal: boolean
+  conventionsDraft: RepoConvention[] | null
+  showNewMissionModal: boolean
+  showHelpModal: boolean
+  onboardingDismissed: boolean
   deleteModalKey: string | null
   deletingMissionKey: string | null
   hasPendingUpdate: boolean
@@ -88,6 +93,22 @@ function savePrefs(): void {
   }
 }
 
+function loadOnboardingDismissed(): boolean {
+  try {
+    return window.localStorage.getItem(ONBOARDING_DISMISSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function saveOnboardingDismissed(): void {
+  try {
+    window.localStorage.setItem(ONBOARDING_DISMISSED_KEY, '1')
+  } catch {
+    // Ignore storage quota / sandbox restrictions
+  }
+}
+
 const initialPrefs = loadSavedPrefs()
 
 const state: UiState = {
@@ -105,7 +126,10 @@ const state: UiState = {
   noteDraft: null,
   showSubWorkers: initialPrefs.showSubWorkers,
   showConventionsModal: false,
-  showCampaignModal: false,
+  conventionsDraft: null,
+  showNewMissionModal: false,
+  showHelpModal: false,
+  onboardingDismissed: loadOnboardingDismissed(),
   deleteModalKey: null,
   deletingMissionKey: null,
   hasPendingUpdate: false,
@@ -121,6 +145,11 @@ let toastTimer: number | null = null
 let confirmCleanTimer: number | null = null
 let isComposingSearch = false
 
+function getLocale(): UiLocale {
+  const navLang = typeof navigator !== 'undefined' ? navigator.language : undefined
+  return state.snapshot?.locale ?? resolveLocale('auto', navLang)
+}
+
 function esc(value: unknown): string {
   return String(value ?? '')
     .replace(/&/g, '&amp;')
@@ -128,19 +157,6 @@ function esc(value: unknown): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;')
-}
-
-function formatRelative(ts: number): string {
-  if (!ts) return '—'
-  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000))
-  if (diffSec < 60) return '刚刚'
-  const min = Math.floor(diffSec / 60)
-  if (min < 60) return `${min} 分钟前`
-  const hr = Math.floor(min / 60)
-  if (hr < 24) return `${hr} 小时前`
-  const day = Math.floor(hr / 24)
-  if (day < 30) return `${day} 天前`
-  return new Date(ts).toLocaleDateString('zh-CN')
 }
 
 function formatClockTime(ts: number): string {
@@ -159,9 +175,9 @@ function formatClockTime(ts: number): string {
   return `${mo}-${dd} ${hh}:${mm}`
 }
 
-function formatTimeLabel(ts: number): string {
+function formatTimeLabel(ts: number, locale: UiLocale): string {
   if (!ts) return '—'
-  return `${formatClockTime(ts)} · ${formatRelative(ts)}`
+  return `${formatClockTime(ts)} · ${formatRelativeTime(ts, locale)}`
 }
 
 function renderTemplatePreview(template: string, key: string): string {
@@ -176,10 +192,11 @@ function renderTemplatePreview(template: string, key: string): string {
     .replace(/\{slug\}/g, safeSlug || 'task')
 }
 
-function cleanMarkdownPreview(raw: string, maxLen = 180): string {
+function cleanMarkdownPreview(raw: string, locale: UiLocale, maxLen = 180): string {
+  const codePlaceholder = t(locale, 'drawer.codePlaceholder')
   const cleaned = (raw || '')
     .replace(/^#{1,6}\s+/gm, '')
-    .replace(/```[\s\S]*?```/g, '[代码]')
+    .replace(/```[\s\S]*?```/g, codePlaceholder)
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
@@ -190,7 +207,7 @@ function cleanMarkdownPreview(raw: string, maxLen = 180): string {
   return `${cleaned.slice(0, maxLen - 1)}…`
 }
 
-function showToast(text: string, tone: 'ok' | 'err' = 'ok'): void {
+function showToast(text: string, tone: 'ok' | 'err' = 'ok', durationMs = 3200): void {
   state.toast = { text, tone }
   renderToast()
   if (toastTimer) window.clearTimeout(toastTimer)
@@ -198,7 +215,7 @@ function showToast(text: string, tone: 'ok' | 'err' = 'ok'): void {
     toastTimer = null
     state.toast = null
     renderToast()
-  }, 3200)
+  }, durationMs)
 }
 
 function getSelectedCard(): MissionCard | null {
@@ -229,6 +246,7 @@ function ensureNoteDraft(card: MissionCard): NoteDraft {
 }
 
 function syncNoteDirtyIndicators(): void {
+  const locale = getLocale()
   const dirty = Boolean(state.noteDraft?.dirty)
   const badge = document.getElementById('mb-note-dirty-badge')
   if (badge) badge.classList.toggle('mb-hidden', !dirty)
@@ -237,7 +255,9 @@ function syncNoteDirtyIndicators(): void {
   const saveBtn = document.getElementById('mb-save-note') as HTMLButtonElement | null
   if (saveBtn) {
     saveBtn.disabled = state.savingNote || !dirty
-    saveBtn.textContent = state.savingNote ? '保存中…' : '保存笔记'
+    saveBtn.textContent = state.savingNote
+      ? t(locale, 'drawer.savingNote')
+      : t(locale, 'drawer.saveNote')
   }
 }
 
@@ -284,8 +304,17 @@ function matchesFilters(card: MissionCard): boolean {
   return hay.includes(q)
 }
 
+function isAnyModalOpen(): boolean {
+  return Boolean(
+    state.showConventionsModal ||
+      state.showNewMissionModal ||
+      state.showHelpModal ||
+      state.deleteModalKey
+  )
+}
+
 function isUserEditingOrModalOpen(): boolean {
-  if (state.showConventionsModal || state.showCampaignModal || state.deleteModalKey) return true
+  if (isAnyModalOpen()) return true
   const active = document.activeElement
   if (!active) return false
   const tag = active.tagName
@@ -334,6 +363,54 @@ function restoreBoardScroll(saved: { boardLeft: number; cols: Record<string, num
     const id = el.dataset.colId
     if (id && saved.cols[id] !== undefined) el.scrollTop = saved.cols[id]
   })
+}
+
+function shouldShowOnboarding(): boolean {
+  if (state.onboardingDismissed) return false
+  const snap = state.snapshot
+  if (!snap) return false
+  return snap.missions.length === 0 || snap.conventions.length === 0
+}
+
+function readConventionsFromDom(): RepoConvention[] {
+  const rows = document.querySelectorAll<HTMLElement>('[data-conv-row]')
+  const result: RepoConvention[] = []
+  rows.forEach((row) => {
+    const repoName = (row.querySelector('.mb-conv-repo') as HTMLInputElement | null)?.value ?? ''
+    const baseBranch = (row.querySelector('.mb-conv-base') as HTMLInputElement | null)?.value ?? ''
+    const branchTemplate =
+      (row.querySelector('.mb-conv-tpl') as HTMLInputElement | null)?.value ?? ''
+    result.push({
+      repoName,
+      baseBranch,
+      branchTemplate
+    })
+  })
+  return result
+}
+
+function openConventionsModal(): void {
+  state.conventionsDraft = (state.snapshot?.conventions ?? []).map((c) => ({ ...c }))
+  state.showConventionsModal = true
+  state.showNewMissionModal = false
+  state.showHelpModal = false
+  renderModal()
+}
+
+function openNewMissionModal(): void {
+  state.showNewMissionModal = true
+  state.showConventionsModal = false
+  state.showHelpModal = false
+  renderModal()
+  const keyInput = document.getElementById('mb-nm-key') as HTMLInputElement | null
+  keyInput?.focus()
+}
+
+function openHelpModal(): void {
+  state.showHelpModal = true
+  state.showConventionsModal = false
+  state.showNewMissionModal = false
+  renderModal()
 }
 
 function focusMissionCard(key: string, options?: { openNewSession?: boolean }): void {
@@ -399,6 +476,7 @@ async function loadSnapshot(force = false, silent = false): Promise<void> {
     state.loading = false
     renderTopbar()
     renderWarnbar()
+    renderOnboarding()
     renderClosedMatches()
     renderBoard()
     // Never clobber an active form or dirty note draft in the drawer during silent background updates
@@ -483,9 +561,10 @@ function injectStyles(): void {
     }
     .mb-brand {
       display: flex;
-      align-items: baseline;
+      align-items: center;
       gap: 8px;
       margin-right: 4px;
+      flex-wrap: wrap;
     }
     .mb-brand-title {
       font-weight: 600;
@@ -493,6 +572,10 @@ function injectStyles(): void {
       letter-spacing: -0.01em;
     }
     .mb-brand-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
       font-size: 12px;
       color: var(--orca-muted-foreground, #9ca3af);
       font-variant-numeric: tabular-nums;
@@ -536,6 +619,7 @@ function injectStyles(): void {
       display: flex;
       gap: 6px;
       margin-left: auto;
+      align-items: center;
     }
     .mb-btn {
       border: 1px solid var(--orca-border);
@@ -564,6 +648,15 @@ function injectStyles(): void {
       color: var(--mb-danger-fg);
     }
     .mb-btn.sm { padding: 3px 8px; font-size: 11px; }
+    .mb-btn.icon {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 600;
+    }
     .mb-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
     .mb-warnbar {
@@ -573,6 +666,59 @@ function injectStyles(): void {
       font-size: 12px;
       color: var(--mb-wait-fg);
       flex-shrink: 0;
+    }
+    .mb-onboarding {
+      padding: 10px 16px;
+      background: var(--orca-card);
+      border-bottom: 1px solid var(--orca-border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+    .mb-onboarding-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .mb-onboarding-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--orca-foreground);
+    }
+    .mb-onboarding-steps {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 900px) {
+      .mb-onboarding-steps {
+        grid-template-columns: 1fr;
+      }
+    }
+    .mb-onboarding-step {
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--orca-border);
+      background: var(--orca-background);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mb-onboarding-step-title {
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .mb-onboarding-step-desc {
+      font-size: 11.5px;
+      color: var(--orca-muted-foreground);
+      line-height: 1.45;
+    }
+    .mb-onboarding-step-act {
+      margin-top: 2px;
+      display: flex;
+      gap: 6px;
     }
     .mb-closed-bar {
       padding: 8px 16px;
@@ -1085,7 +1231,7 @@ function injectStyles(): void {
       padding: 20px;
     }
     .mb-modal {
-      width: 620px;
+      width: 640px;
       max-width: 94vw;
       max-height: 85vh;
       background: var(--orca-popover, var(--orca-card));
@@ -1118,10 +1264,52 @@ function injectStyles(): void {
       justify-content: flex-end;
       gap: 8px;
     }
+    .mb-hint-box {
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--orca-border);
+      background: var(--orca-background);
+      font-size: 11.5px;
+      color: var(--orca-muted-foreground);
+      line-height: 1.5;
+    }
+    .mb-kbd-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--orca-border);
+      background: var(--orca-background);
+      font-size: 12px;
+    }
+    .mb-kbd {
+      font-family: var(--orca-font-mono, monospace);
+      font-size: 11px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--orca-border);
+      background: var(--orca-card);
+      color: var(--orca-foreground);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .mb-tip-list {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--orca-foreground);
+      line-height: 1.5;
+    }
     .mb-toast {
       position: fixed;
       right: 18px;
       bottom: 18px;
+      max-width: 460px;
       padding: 8px 14px;
       border-radius: 7px;
       font-size: 12px;
@@ -1141,12 +1329,14 @@ function injectStyles(): void {
 }
 
 function renderCardHtml(card: MissionCard): string {
+  const locale = getLocale()
   const isSelected = state.selectedKey === card.key
   const wtChips = card.worktrees
     .map((w) => {
       const chipText = w.branch ? `${w.repoName} · ${w.branch}` : w.repoName
+      const chipTitle = pickText(locale, `点击切到 ${chipText}`, `Switch to ${chipText}`)
       return `
-      <button class="mb-wt-chip" data-open-wt="${esc(w.workspaceListId || w.id)}" title="点击切到 ${esc(chipText)}">
+      <button class="mb-wt-chip" data-open-wt="${esc(w.workspaceListId || w.id)}" title="${esc(chipTitle)}">
         <span>${esc(chipText)}</span>
       </button>`
     })
@@ -1165,8 +1355,13 @@ function renderCardHtml(card: MissionCard): string {
   if (card.waitingAgentCount > 0) {
     const waiting = pickOpenAgent('waiting')
     if (waiting) {
+      const tip = pickText(
+        locale,
+        `点击直接跳转到待回复会话：${waiting.title} (${waiting.repoName})`,
+        `Jump to session awaiting reply: ${waiting.title} (${waiting.repoName})`
+      )
       badges.push(
-        `<button class="mb-badge wait mb-badge-btn" data-jump-agent="${esc(waiting.sessionId)}" data-agent-wt="${esc(waiting.worktreeId)}" data-agent-kind="${esc(waiting.agent)}" data-term-id="${esc(waiting.terminalId || '')}" data-term-handle="${esc(waiting.terminalHandle || '')}" title="点击直接跳转到待回复会话：${esc(waiting.title)} (${esc(waiting.repoName)})">待回复 ${card.waitingAgentCount} ↗</button>`
+        `<button class="mb-badge wait mb-badge-btn" data-jump-agent="${esc(waiting.sessionId)}" data-agent-wt="${esc(waiting.worktreeId)}" data-agent-kind="${esc(waiting.agent)}" data-term-id="${esc(waiting.terminalId || '')}" data-term-handle="${esc(waiting.terminalHandle || '')}" title="${esc(tip)}">${esc(t(locale, 'badge.waitingReply'))} ${card.waitingAgentCount} ↗</button>`
       )
     }
   }
@@ -1174,16 +1369,29 @@ function renderCardHtml(card: MissionCard): string {
     const openDone = pickOpenAgent('done')
     if (openDone) {
       const hasUnread = card.unreadDoneAgentCount > 0
+      const tip = pickText(
+        locale,
+        `点击直接跳转到已打开的会话：${openDone.title} (${openDone.repoName})`,
+        `Jump to open session: ${openDone.title} (${openDone.repoName})`
+      )
+      const label = hasUnread
+        ? `${t(locale, 'badge.unreadDone')} ${card.unreadDoneAgentCount}`
+        : `${pickText(locale, '空闲', 'Idle')} ${card.openDoneAgentCount}`
       badges.push(
-        `<button class="mb-badge ${hasUnread ? 'open' : ''} mb-badge-btn" data-jump-agent="${esc(openDone.sessionId)}" data-agent-wt="${esc(openDone.worktreeId)}" data-agent-kind="${esc(openDone.agent)}" data-term-id="${esc(openDone.terminalId || '')}" data-term-handle="${esc(openDone.terminalHandle || '')}" title="点击直接跳转到已打开的会话：${esc(openDone.title)} (${esc(openDone.repoName)})">${hasUnread ? `未读 ${card.unreadDoneAgentCount}` : `空闲 ${card.openDoneAgentCount}`} ↗</button>`
+        `<button class="mb-badge ${hasUnread ? 'open' : ''} mb-badge-btn" data-jump-agent="${esc(openDone.sessionId)}" data-agent-wt="${esc(openDone.worktreeId)}" data-agent-kind="${esc(openDone.agent)}" data-term-id="${esc(openDone.terminalId || '')}" data-term-handle="${esc(openDone.terminalHandle || '')}" title="${esc(tip)}">${esc(label)} ↗</button>`
       )
     }
   }
   if (card.activeAgentCount > 0) {
     const live = pickOpenAgent('working')
     if (live) {
+      const tip = pickText(
+        locale,
+        `点击直接跳转到执行中的会话：${live.title} (${live.repoName})`,
+        `Jump to active session: ${live.title} (${live.repoName})`
+      )
       badges.push(
-        `<button class="mb-badge live mb-badge-btn" data-jump-agent="${esc(live.sessionId)}" data-agent-wt="${esc(live.worktreeId)}" data-agent-kind="${esc(live.agent)}" data-term-id="${esc(live.terminalId || '')}" data-term-handle="${esc(live.terminalHandle || '')}" title="点击直接跳转到执行中的会话：${esc(live.title)} (${esc(live.repoName)})">● 执行 ${card.activeAgentCount} ↗</button>`
+        `<button class="mb-badge live mb-badge-btn" data-jump-agent="${esc(live.sessionId)}" data-agent-wt="${esc(live.worktreeId)}" data-agent-kind="${esc(live.agent)}" data-term-id="${esc(live.terminalId || '')}" data-term-handle="${esc(live.terminalHandle || '')}" title="${esc(tip)}">● ${esc(pickText(locale, '执行', 'Working'))} ${card.activeAgentCount} ↗</button>`
       )
     }
   }
@@ -1192,56 +1400,102 @@ function renderCardHtml(card: MissionCard): string {
   )
   if (card.isZombie) {
     if (card.allWorktreesMerged && !card.hasDirtyWorktree) {
-      badges.push(`<span class="mb-badge live">已合主分支 · 可清理</span>`)
+      badges.push(
+        `<span class="mb-badge live">${esc(pickText(locale, '已合主分支 · 可清理', 'Merged · Safe to clean'))}</span>`
+      )
     } else if (card.hasDirtyWorktree) {
-      badges.push(`<span class="mb-badge zombie">有未提交 · 勿删</span>`)
+      badges.push(
+        `<span class="mb-badge zombie">${esc(pickText(locale, '有未提交 · 勿删', 'Uncommitted · Hold'))}</span>`
+      )
     } else if (anyDevelopOnly) {
-      badges.push(`<span class="mb-badge wait">仅合 develop · 勿删</span>`)
+      badges.push(
+        `<span class="mb-badge wait">${esc(pickText(locale, '仅合 develop · 勿删', 'Develop only · Hold'))}</span>`
+      )
     } else {
-      badges.push(`<span class="mb-badge wait">未合主分支 · 勿删</span>`)
+      badges.push(
+        `<span class="mb-badge wait">${esc(pickText(locale, '未合主分支 · 勿删', 'Unmerged · Hold'))}</span>`
+      )
     }
   } else {
     if (card.shippedMarked) {
-      badges.push(`<span class="mb-badge live">已标记上线</span>`)
+      badges.push(`<span class="mb-badge live">${esc(t(locale, 'badge.shipped'))}</span>`)
     } else if (card.jiraClosedWorkPending) {
       const pendingLabel =
         card.worktrees.length === 0
-          ? `Jira ${card.issueStatus} · 待开仓`
+          ? pickText(locale, `Jira ${card.issueStatus} · 待开仓`, `Jira ${card.issueStatus} · No WT`)
           : card.allWorktreesMerged && card.hasDirtyWorktree
-            ? `Jira ${card.issueStatus} · 有未提交`
+            ? pickText(
+                locale,
+                `Jira ${card.issueStatus} · 有未提交`,
+                `Jira ${card.issueStatus} · Dirty`
+              )
             : card.allWorktreesMerged
-              ? `Jira ${card.issueStatus} · 有未推送`
+              ? pickText(
+                  locale,
+                  `Jira ${card.issueStatus} · 有未推送`,
+                  `Jira ${card.issueStatus} · Unpushed`
+                )
               : anyDevelopOnly
-                ? `Jira ${card.issueStatus} · 仅合 develop`
-                : `Jira ${card.issueStatus} · 未合主干`
-      badges.push(
-        `<span class="mb-badge wait" title="Jira 已标记为「${esc(card.issueStatus)}」，但本地仍有未完成/未合入主干的工作区">${esc(pendingLabel)}</span>`
+                ? pickText(
+                    locale,
+                    `Jira ${card.issueStatus} · 仅合 develop`,
+                    `Jira ${card.issueStatus} · Develop only`
+                  )
+                : t(locale, 'badge.jiraClosedPending', { status: card.issueStatus })
+      const pendingTitle = pickText(
+        locale,
+        `Jira 已标记为「${card.issueStatus}」，但本地仍有未完成/未合入主干的工作区`,
+        `Jira is marked "${card.issueStatus}", but local worktrees are not yet merged to main`
       )
+      badges.push(`<span class="mb-badge wait" title="${esc(pendingTitle)}">${esc(pendingLabel)}</span>`)
     } else if (card.allWorktreesMerged && !card.hasDirtyWorktree && card.worktrees.length > 0) {
-      badges.push(`<span class="mb-badge live">已合主分支</span>`)
+      badges.push(`<span class="mb-badge live">${esc(t(locale, 'badge.mergedMain'))}</span>`)
     } else if (anyDevelopOnly) {
-      badges.push(`<span class="mb-badge wait">已合 develop</span>`)
+      badges.push(`<span class="mb-badge wait">${esc(t(locale, 'badge.mergedDevelop'))}</span>`)
     } else if (card.issueStatus) {
       badges.push(`<span class="mb-badge">${esc(card.issueStatus)}</span>`)
+    } else if (card.source === 'campaign') {
+      badges.push(`<span class="mb-badge">${esc(t(locale, 'badge.customMission'))}</span>`)
     }
   }
   if (card.promptBlocks.length > 0) {
     badges.push(`<span class="mb-badge">Prompt ×${card.promptBlocks.length}</span>`)
   }
 
-  const progressText = card.isZombie ? card.zombieReason : cleanMarkdownPreview(card.latestProgress, 140)
+  const progressText = card.isZombie
+    ? card.zombieReason
+    : cleanMarkdownPreview(card.latestProgress, locale, 140)
   const footTime = card.latestMainSessionAt
-    ? `主会话 ${formatClockTime(card.latestMainSessionAt)}`
-    : formatRelative(card.updatedAt)
+    ? pickText(
+        locale,
+        `主会话 ${formatClockTime(card.latestMainSessionAt)}`,
+        `Session ${formatClockTime(card.latestMainSessionAt)}`
+      )
+    : formatRelativeTime(card.updatedAt, locale)
   const defaultAgent = getDefaultAgent()
   const newSessionBtn =
     card.worktrees.length > 0
       ? `<button class="mb-badge open mb-badge-btn" data-card-new-session="${esc(card.key)}" title="${esc(
           card.worktrees.length === 1
-            ? `用默认 Agent (${defaultAgent}) 在 ${card.worktrees[0].repoName} 新开干净会话`
-            : `此任务关联 ${card.worktrees.length} 个工作区，点击选择仓库与 Agent 新开会话`
-        )}">+ 新会话</button>`
+            ? pickText(
+                locale,
+                `用默认 Agent (${defaultAgent}) 在 ${card.worktrees[0].repoName} 新开干净会话`,
+                `Start a fresh ${defaultAgent} session in ${card.worktrees[0].repoName}`
+              )
+            : pickText(
+                locale,
+                `此任务关联 ${card.worktrees.length} 个工作区，点击选择仓库与 Agent 新开会话`,
+                `This mission has ${card.worktrees.length} worktrees; click to pick repo & agent`
+              )
+        )}">+ ${esc(t(locale, 'drawer.newSession'))}</button>`
       : ''
+
+  const subCount = card.agents.length - card.mainSessionCount
+  const footStats = pickText(
+    locale,
+    `${card.worktrees.length} 仓 · 主会话 ${card.mainSessionCount}${subCount > 0 ? ` (+${subCount}子)` : ''}`,
+    `${card.worktrees.length} ${card.worktrees.length === 1 ? 'repo' : 'repos'} · ${card.mainSessionCount} ${card.mainSessionCount === 1 ? 'session' : 'sessions'}${subCount > 0 ? ` (+${subCount})` : ''}`
+  )
 
   return `
     <div class="mb-card ${isSelected ? 'selected' : ''}" draggable="true" data-card-key="${esc(card.key)}" data-select-card="${esc(card.key)}">
@@ -1257,7 +1511,7 @@ function renderCardHtml(card: MissionCard): string {
           : ''
       }
       <div class="mb-card-foot">
-        <span>${card.worktrees.length} 仓 · 主会话 ${card.mainSessionCount}${card.agents.length > card.mainSessionCount ? ` (+${card.agents.length - card.mainSessionCount}子)` : ''}</span>
+        <span>${esc(footStats)}</span>
         <span class="mb-card-foot-right">
           <span class="mb-mono" style="font-size:10.5px;">${esc(footTime)}</span>
           ${newSessionBtn}
@@ -1268,12 +1522,16 @@ function renderCardHtml(card: MissionCard): string {
 }
 
 function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
+  const locale = getLocale()
+  const columns = getColumnsMeta(locale)
   const defaultAgent = getDefaultAgent()
   const agentOptions = getAgentOptions()
-  const columnOptions = COLUMNS.map(
-    (c) =>
-      `<option value="${c.id}" ${card.column === c.id ? 'selected' : ''}>${esc(c.label)}</option>`
-  ).join('')
+  const columnOptions = columns
+    .map(
+      (c) =>
+        `<option value="${c.id}" ${card.column === c.id ? 'selected' : ''}>${esc(c.label)}</option>`
+    )
+    .join('')
 
   const repoOptions = snap.repos
     .map(
@@ -1296,63 +1554,111 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
   if (state.drawerTab === 'worktrees') {
     const wtRows =
       card.worktrees.length === 0
-        ? `<div class="mb-muted">当前尚未关联任何 worktree，可在下方按仓库规范一键创建。</div>`
+        ? `<div class="mb-muted">${esc(
+            pickText(
+              locale,
+              '当前尚未关联任何 worktree，可在下方按仓库规范一键创建。',
+              'No linked worktrees yet. Use the form below to create one from your repo conventions.'
+            )
+          )}</div>`
         : card.worktrees
             .map((w) => {
               const gs = w.gitState
               const gitBadges: string[] = []
-              let cleanBtnLabel = '未合主分支'
+              let cleanBtnLabel = t(locale, 'badge.unmergedMain')
               let canSafeClean = false
               if (gs?.checked) {
                 if (gs.mergedToMainRef) {
                   gitBadges.push(
-                    `<button class="mb-badge live mb-badge-btn" data-git-detail="${esc(w.id)}" title="点击查看提交与合入详情">已合入主分支 ${esc(gs.mergedToMainRef)}</button>`
+                    `<button class="mb-badge live mb-badge-btn" data-git-detail="${esc(w.id)}" title="${esc(
+                      pickText(locale, '点击查看提交与合入详情', 'Click to inspect commits & merge status')
+                    )}">${esc(
+                      pickText(
+                        locale,
+                        `已合入主分支 ${gs.mergedToMainRef}`,
+                        `Merged into ${gs.mergedToMainRef}`
+                      )
+                    )}</button>`
                   )
                   if (gs.dirtyCount === 0 && gs.unpushedCount === 0) {
                     canSafeClean = true
-                    cleanBtnLabel = '安全清理'
+                    cleanBtnLabel = t(locale, 'drawer.cleanWorktree')
                   } else {
-                    cleanBtnLabel = gs.dirtyCount > 0 ? '有未提交' : '有未推送'
+                    cleanBtnLabel =
+                      gs.dirtyCount > 0
+                        ? pickText(locale, '有未提交', 'Uncommitted')
+                        : pickText(locale, '有未推送', 'Unpushed')
                   }
                 } else if (gs.noOwnCommitsBaseRef) {
                   const behindText =
-                    gs.behindMainCount > 0 ? `，落后 ${gs.behindMainCount} 提交` : ''
+                    gs.behindMainCount > 0
+                      ? pickText(
+                          locale,
+                          `，落后 ${gs.behindMainCount} 提交`,
+                          `, ${gs.behindMainCount} behind`
+                        )
+                      : ''
                   gitBadges.push(
-                    `<button class="mb-badge mb-badge-btn" data-git-detail="${esc(w.id)}" title="点击查看详情">尚无新提交（基于 ${esc(gs.noOwnCommitsBaseRef)}${behindText}）</button>`
+                    `<button class="mb-badge mb-badge-btn" data-git-detail="${esc(w.id)}" title="${esc(
+                      pickText(locale, '点击查看详情', 'Click to view details')
+                    )}">${esc(
+                      pickText(
+                        locale,
+                        `尚无新提交（基于 ${gs.noOwnCommitsBaseRef}${behindText}）`,
+                        `No new commits (from ${gs.noOwnCommitsBaseRef}${behindText})`
+                      )
+                    )}</button>`
                   )
                   if (gs.dirtyCount === 0) {
                     canSafeClean = true
-                    cleanBtnLabel = '清理空工作区'
+                    cleanBtnLabel = pickText(locale, '清理空工作区', 'Clean Empty')
                   } else {
-                    cleanBtnLabel = '有未提交'
+                    cleanBtnLabel = pickText(locale, '有未提交', 'Uncommitted')
                   }
                 } else {
                   gitBadges.push(
-                    `<button class="mb-badge wait mb-badge-btn" data-git-detail="${esc(w.id)}" title="点击查看尚未合入主分支的 commit 列表">未合入主分支 ▾</button>`
+                    `<button class="mb-badge wait mb-badge-btn" data-git-detail="${esc(w.id)}" title="${esc(
+                      pickText(
+                        locale,
+                        '点击查看尚未合入主分支的 commit 列表',
+                        'Click to inspect commits not yet merged to main'
+                      )
+                    )}">${esc(t(locale, 'badge.unmergedMain'))} ▾</button>`
                   )
-                  cleanBtnLabel = gs.dirtyCount > 0 ? '有未提交' : '未合主分支'
+                  cleanBtnLabel =
+                    gs.dirtyCount > 0
+                      ? pickText(locale, '有未提交', 'Uncommitted')
+                      : t(locale, 'badge.unmergedMain')
                 }
                 if (gs.mergedToDevelop) {
                   gitBadges.push(
-                    `<button class="mb-badge ${gs.mergedToMainRef ? '' : 'wait'} mb-badge-btn" data-git-detail="${esc(w.id)}" title="点击查看 develop 合入记录">已合入 develop</button>`
+                    `<button class="mb-badge ${gs.mergedToMainRef ? '' : 'wait'} mb-badge-btn" data-git-detail="${esc(w.id)}" title="${esc(
+                      pickText(locale, '点击查看 develop 合入记录', 'Click to view develop merge info')
+                    )}">${esc(t(locale, 'badge.mergedDevelop'))}</button>`
                   )
                 }
                 if (gs.dirtyCount > 0) {
                   gitBadges.push(
-                    `<button class="mb-badge zombie mb-badge-btn" data-open-changes="${esc(w.id)}" title="点击在 Orca 打开未提交文件的 Diff">未提交 ${gs.dirtyCount} 项 ↗</button>`
+                    `<button class="mb-badge zombie mb-badge-btn" data-open-changes="${esc(w.id)}" title="${esc(
+                      pickText(locale, '点击在 Orca 打开未提交文件的 Diff', 'Open uncommitted diffs in Orca')
+                    )}">${esc(t(locale, 'badge.dirtyCount', { count: gs.dirtyCount }))} ↗</button>`
                   )
                 } else {
                   gitBadges.push(
-                    `<button class="mb-badge mb-badge-btn" data-git-detail="${esc(w.id)}" title="点击查看当前 Git 改动与提交详情">工作区干净</button>`
+                    `<button class="mb-badge mb-badge-btn" data-git-detail="${esc(w.id)}" title="${esc(
+                      pickText(locale, '点击查看当前 Git 改动与提交详情', 'Inspect Git changes & commits')
+                    )}">${esc(pickText(locale, '工作区干净', 'Clean'))}</button>`
                   )
                 }
                 if (gs.unpushedCount > 0) {
                   gitBadges.push(
-                    `<button class="mb-badge wait mb-badge-btn" data-git-detail="${esc(w.id)}" title="点击查看未推送的 commit">未推送 ${gs.unpushedCount}</button>`
+                    `<button class="mb-badge wait mb-badge-btn" data-git-detail="${esc(w.id)}" title="${esc(
+                      pickText(locale, '点击查看未推送的 commit', 'Inspect unpushed commits')
+                    )}">${esc(t(locale, 'badge.unpushedCount', { count: gs.unpushedCount }))}</button>`
                   )
                 }
               } else {
-                cleanBtnLabel = '检查 Git'
+                cleanBtnLabel = pickText(locale, '检查 Git', 'Check Git')
               }
               const detail = state.expandedGitWtId === w.id ? state.gitDetailByWt[w.id] : null
               const isLoadingDetail =
@@ -1360,30 +1666,34 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
               const gitDetailHtml =
                 state.expandedGitWtId === w.id
                   ? isLoadingDetail
-                    ? `<div class="mb-muted" style="padding-top:4px;">正在读取 Git 改动与提交详情…</div>`
+                    ? `<div class="mb-muted" style="padding-top:4px;">${esc(t(locale, 'panel.gitLoading'))}</div>`
                     : detail
                       ? `<div style="border-top:1px solid var(--orca-border);padding-top:8px;margin-top:4px;display:flex;flex-direction:column;gap:6px;">
                           ${
                             detail.dirtyFiles.length > 0
                               ? `<div style="display:flex;flex-direction:column;gap:4px;">
                                   <div class="mb-row-line">
-                                    <span style="font-size:11.5px;font-weight:600;color:var(--mb-danger-fg);">未提交文件 (${detail.dirtyFiles.length})</span>
-                                    <button class="mb-btn sm primary" data-open-changes="${esc(w.id)}">打开全部 Diff</button>
+                                    <span style="font-size:11.5px;font-weight:600;color:var(--mb-danger-fg);">${esc(t(locale, 'panel.gitDirtyFiles', { count: detail.dirtyFiles.length }))}</span>
+                                    <button class="mb-btn sm primary" data-open-changes="${esc(w.id)}">${esc(t(locale, 'drawer.openAllDiffs'))}</button>
                                   </div>
                                   ${detail.dirtyFiles
                                     .slice(0, 15)
                                     .map(
                                       (f) =>
-                                        `<button class="mb-wt-chip" data-open-file-diff="${esc(w.id)}" data-file-path="${esc(f.path)}" title="点击在 Orca 打开该文件 Diff"><span>[${esc(f.status)}] ${esc(f.path)}</span></button>`
+                                        `<button class="mb-wt-chip" data-open-file-diff="${esc(w.id)}" data-file-path="${esc(f.path)}" title="${esc(
+                                          pickText(locale, '点击在 Orca 打开该文件 Diff', 'Open diff for this file in Orca')
+                                        )}"><span>[${esc(f.status)}] ${esc(f.path)}</span></button>`
                                     )
                                     .join('')}
                                 </div>`
-                              : `<div class="mb-muted">工作区无未提交改动。</div>`
+                              : `<div class="mb-muted">${esc(
+                                  pickText(locale, '工作区无未提交改动。', 'No uncommitted changes.')
+                                )}</div>`
                           }
                           ${
                             detail.unpushedCommits.length > 0
                               ? `<div style="display:flex;flex-direction:column;gap:3px;padding-top:4px;">
-                                  <span style="font-size:11.5px;font-weight:600;">未推送提交 (${detail.unpushedCommits.length})</span>
+                                  <span style="font-size:11.5px;font-weight:600;">${esc(t(locale, 'panel.gitUnpushedCommits', { count: detail.unpushedCommits.length }))}</span>
                                   ${detail.unpushedCommits
                                     .slice(0, 10)
                                     .map(
@@ -1395,7 +1705,7 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
                               : ''
                           }
                           <div class="mb-row-line" style="padding-top:2px;">
-                            <span style="font-size:11.5px;font-weight:600;">未合入 ${esc(detail.mainRef)} 的提交 (${detail.unmergedCommits.length})</span>
+                            <span style="font-size:11.5px;font-weight:600;">${esc(t(locale, 'panel.gitUnmergedCommits', { mainRef: detail.mainRef, count: detail.unmergedCommits.length }))}</span>
                           </div>
                           ${
                             detail.unmergedCommits.length > 0
@@ -1406,11 +1716,11 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
                                       `<div class="mb-mono mb-muted" style="font-size:11px;">${esc(c.sha)} (${esc(c.date)}) ${esc(c.subject)}</div>`
                                   )
                                   .join('')
-                              : `<div class="mb-muted">相对 ${esc(detail.mainRef)} 无未合入独立提交。</div>`
+                              : `<div class="mb-muted">${esc(t(locale, 'panel.gitNoUnmergedCommits', { mainRef: detail.mainRef }))}</div>`
                           }
                           ${
                             detail.developMergeLine
-                              ? `<div class="mb-mono mb-muted" style="font-size:11px;">develop 合入：${esc(detail.developMergeLine)}</div>`
+                              ? `<div class="mb-mono mb-muted" style="font-size:11px;">${esc(t(locale, 'panel.gitDevelopMerge', { line: detail.developMergeLine }))}</div>`
                               : ''
                           }
                         </div>`
@@ -1422,19 +1732,41 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
             <div class="mb-row-line">
               <strong class="mb-mono">${esc(w.repoName)}</strong>
               <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-                <button class="mb-btn sm primary" data-open-wt="${esc(w.workspaceListId || w.id)}">打开工作区</button>
-                <button class="mb-btn sm" data-new-session-wt="${esc(w.workspaceListId || w.id)}" data-mission-key="${esc(card.key)}" data-wt-repo="${esc(w.repoName)}" title="用默认 Agent (${esc(defaultAgent)}) 在 ${esc(w.repoName)} 新开干净会话">+ 新会话</button>
-                <button class="mb-btn sm" data-git-detail="${esc(w.id)}" title="展开实时 Git 改动文件与提交详情">${
-                  gs?.checked && gs.dirtyCount > 0 ? `查看改动 (${gs.dirtyCount})` : '查看改动'
-                }</button>
+                <button class="mb-btn sm primary" data-open-wt="${esc(w.workspaceListId || w.id)}">${esc(
+                  pickText(locale, '打开工作区', 'Open')
+                )}</button>
+                <button class="mb-btn sm" data-new-session-wt="${esc(w.workspaceListId || w.id)}" data-mission-key="${esc(card.key)}" data-wt-repo="${esc(w.repoName)}" title="${esc(
+                  pickText(
+                    locale,
+                    `用默认 Agent (${defaultAgent}) 在 ${w.repoName} 新开干净会话`,
+                    `Start a fresh ${defaultAgent} session in ${w.repoName}`
+                  )
+                )}">+ ${esc(t(locale, 'drawer.newSession'))}</button>
+                <button class="mb-btn sm" data-git-detail="${esc(w.id)}" title="${esc(
+                  pickText(locale, '展开实时 Git 改动文件与提交详情', 'Inspect live Git changes & commits')
+                )}">${esc(
+                  gs?.checked && gs.dirtyCount > 0
+                    ? pickText(locale, `查看改动 (${gs.dirtyCount})`, `Changes (${gs.dirtyCount})`)
+                    : pickText(locale, '查看改动', 'Inspect Git')
+                )}</button>
                 ${
                   !w.isMainWorktree && canSafeClean
-                    ? `<button class="mb-btn sm danger" data-clean-wt="${esc(w.id)}" title="${isConfirmingClean ? '再次点击将真正移除此工作区' : '点击后需再次确认才会移除'}">${isConfirmingClean ? '确认移除？' : cleanBtnLabel}</button>`
+                    ? `<button class="mb-btn sm danger" data-clean-wt="${esc(w.id)}" title="${esc(
+                        isConfirmingClean
+                          ? pickText(locale, '再次点击将真正移除此工作区', 'Click again to remove this worktree')
+                          : pickText(locale, '点击后需再次确认才会移除', 'Requires second click to confirm removal')
+                      )}">${esc(isConfirmingClean ? t(locale, 'drawer.confirmCleanWorktree') : cleanBtnLabel)}</button>`
                     : ''
                 }
               </div>
             </div>
-            <div class="mb-mono mb-muted">分支：${esc(w.branch)} · 状态：${esc(w.workspaceStatus)}</div>
+            <div class="mb-mono mb-muted">${esc(
+              pickText(
+                locale,
+                `分支：${w.branch} · 状态：${w.workspaceStatus}`,
+                `Branch: ${w.branch} · Status: ${w.workspaceStatus}`
+              )
+            )}</div>
             ${gitBadges.length > 0 ? `<div class="mb-badges">${gitBadges.join('')}</div>` : ''}
             ${(() => {
               const wtAgents = card.agents.filter(
@@ -1450,19 +1782,24 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
                       : a.state === 'waiting' || a.state === 'blocked'
                         ? 'wait'
                         : 'open'
-                  return `<button class="mb-badge ${cls} mb-badge-btn" data-jump-agent="${esc(a.sessionId)}" data-agent-wt="${esc(a.worktreeId)}" data-agent-kind="${esc(a.agent)}" data-term-id="${esc(a.terminalId || '')}" data-term-handle="${esc(a.terminalHandle || '')}" title="定位 Agent 会话：${esc(a.title)}">Agent: ${esc(a.agent)} ↗</button>`
+                  const tip = pickText(locale, `定位 Agent 会话：${a.title}`, `Focus agent session: ${a.title}`)
+                  return `<button class="mb-badge ${cls} mb-badge-btn" data-jump-agent="${esc(a.sessionId)}" data-agent-wt="${esc(a.worktreeId)}" data-agent-kind="${esc(a.agent)}" data-term-id="${esc(a.terminalId || '')}" data-term-handle="${esc(a.terminalHandle || '')}" title="${esc(tip)}">Agent: ${esc(a.agent)} ↗</button>`
                 })
                 .join('')
               const termBtns = terms
-                .map(
-                  (t) =>
-                    `<button class="mb-badge mb-badge-btn" data-jump-agent="" data-agent-wt="${esc(w.workspaceListId || w.id)}" data-term-id="${esc(t.terminalId || '')}" data-term-handle="${esc(t.handle)}" title="点击切到该工作区里开着的普通终端：${esc(t.title)}">终端: ${esc(t.title)} ↗</button>`
-                )
+                .map((term) => {
+                  const tip = pickText(
+                    locale,
+                    `点击切到该工作区里开着的普通终端：${term.title}`,
+                    `Focus shell terminal in this worktree: ${term.title}`
+                  )
+                  return `<button class="mb-badge mb-badge-btn" data-jump-agent="" data-agent-wt="${esc(w.workspaceListId || w.id)}" data-term-id="${esc(term.terminalId || '')}" data-term-handle="${esc(term.handle)}" title="${esc(tip)}">${esc(t(locale, 'drawer.plainTerminal', { title: term.title }))} ↗</button>`
+                })
                 .join('')
               return `<div class="mb-badges">${agentBtns}${termBtns}</div>`
             })()}
             <div class="mb-muted" style="word-break:break-all;">${esc(w.path)}</div>
-            ${w.comment ? `<div class="mb-muted">备注：${esc(w.comment)}</div>` : ''}
+            ${w.comment ? `<div class="mb-muted">${esc(pickText(locale, `备注：${w.comment}`, `Note: ${w.comment}`))}</div>` : ''}
             ${gitDetailHtml}
           </div>`
             })
@@ -1472,10 +1809,10 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
       card.source === 'orphan' && card.worktrees[0]
         ? `
         <div class="mb-form">
-          <div class="mb-section-title">归并到 Jira / 战役</div>
+          <div class="mb-section-title">${esc(t(locale, 'drawer.linkWorktree'))}</div>
           <div style="display:flex;gap:6px;">
-            <input id="mb-link-key" placeholder="输入 Jira Key（如 PROJ-123）或战役名" />
-            <button class="mb-btn primary" id="mb-link-submit" data-wt="${esc(card.worktrees[0].id)}">绑定</button>
+            <input id="mb-link-key" placeholder="${esc(t(locale, 'drawer.linkPlaceholder'))}" />
+            <button class="mb-btn primary" id="mb-link-submit" data-wt="${esc(card.worktrees[0].id)}">${esc(t(locale, 'panel.quickLinkAction'))}</button>
           </div>
         </div>`
         : ''
@@ -1484,46 +1821,54 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
 
     tabContent = `
       <div>
-        <div class="mb-section-title">关联工作区 (${card.worktrees.length})</div>
+        <div class="mb-section-title">${esc(
+          pickText(locale, `关联工作区 (${card.worktrees.length})`, `Linked Worktrees (${card.worktrees.length})`)
+        )}</div>
         <div style="display:flex;flex-direction:column;gap:8px;">${wtRows}</div>
       </div>
       ${orphanLinkBox}
       <form class="mb-form" id="mb-add-wt-form">
-        <div class="mb-section-title">按仓库规范新增 Worktree</div>
+        <div class="mb-section-title">${esc(
+          pickText(locale, '按仓库规范新增 Worktree', 'Add Worktree via Repo Conventions')
+        )}</div>
         <div class="mb-field">
-          <label>选择目标仓库</label>
+          <label>${esc(t(locale, 'form.worktree.repo'))}</label>
           <select id="mb-wt-repo">${repoOptions}</select>
         </div>
         <div class="mb-grid2">
           <div class="mb-field">
-            <label>Base 分支（按规范预填）</label>
+            <label>${esc(t(locale, 'form.worktree.baseBranch'))}</label>
             <input id="mb-wt-base" value="${esc(firstRepo?.defaultBaseBranch || 'main')}" />
           </div>
           <div class="mb-field">
-            <label>新建分支名（按规范生成）</label>
+            <label>${esc(t(locale, 'form.worktree.branch'))}</label>
             <input id="mb-wt-branch" value="${esc(defaultBranchPreview)}" />
           </div>
         </div>
         <div class="mb-field">
-          <label>Worktree 显示名</label>
+          <label>${esc(t(locale, 'form.worktree.name'))}</label>
           <input id="mb-wt-name" value="${esc(card.key)}" />
         </div>
         <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
           <input type="checkbox" id="mb-wt-launch-agent" />
-          创建后立即启动 Agent
+          ${esc(t(locale, 'form.worktree.launchAgent'))}
         </label>
         <div id="mb-wt-agent-opts" class="mb-hidden" style="display:flex;flex-direction:column;gap:8px;">
           <div class="mb-field">
-            <label>启动 Agent</label>
+            <label>${esc(t(locale, 'form.worktree.agent'))}</label>
             <select id="mb-wt-agent">${agentOpts}</select>
           </div>
           <div class="mb-field">
-            <label>首条 Prompt（可选，已预填首个 Prompt 块）</label>
-            <textarea id="mb-wt-prompt" placeholder="留空则仅打开 Agent 会话">${esc(firstPrompt)}</textarea>
+            <label>${esc(t(locale, 'form.worktree.prompt'))}</label>
+            <textarea id="mb-wt-prompt" placeholder="${esc(
+              pickText(locale, '留空则仅打开 Agent 会话', 'Leave blank to open a clean agent session')
+            )}">${esc(firstPrompt)}</textarea>
           </div>
         </div>
         <div style="display:flex;justify-content:flex-end;">
-          <button type="submit" class="mb-btn primary" ${snap.repos.length === 0 ? 'disabled' : ''}>创建并绑定到 ${esc(card.key)}</button>
+          <button type="submit" class="mb-btn primary" ${snap.repos.length === 0 ? 'disabled' : ''}>${esc(
+            pickText(locale, `创建并绑定到 ${card.key}`, `Create & Link to ${card.key}`)
+          )}</button>
         </div>
       </form>
     `
@@ -1538,51 +1883,69 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
 
     tabContent = `
       <form class="mb-form" id="mb-park-form">
-        <div class="mb-section-title">挂起等后端 / 留存断点快照</div>
+        <div class="mb-section-title">${esc(
+          pickText(locale, '挂起任务 / 留存断点快照', 'Park Mission & Save Handoff Snapshot')
+        )}</div>
         <div class="mb-field">
-          <label>卡在谁 / 等什么接口</label>
-          <input id="mb-park-blocked" placeholder="例如：等待后端接口 /api/items 联调" value="${esc(h?.blockedBy || '')}" />
+          <label>${esc(t(locale, 'form.handoff.blockedBy'))}</label>
+          <input id="mb-park-blocked" placeholder="${esc(t(locale, 'form.handoff.blockedByPlaceholder'))}" value="${esc(h?.blockedBy || '')}" />
         </div>
         <div class="mb-field">
-          <label>当前做到哪</label>
-          <textarea id="mb-park-summary" placeholder="页面与交互逻辑已完成，等待真实接口联调">${esc(h?.summary || '')}</textarea>
+          <label>${esc(t(locale, 'form.handoff.summary'))}</label>
+          <textarea id="mb-park-summary" placeholder="${esc(t(locale, 'form.handoff.summaryPlaceholder'))}">${esc(h?.summary || '')}</textarea>
         </div>
         <div class="mb-field">
-          <label>当时 Mock 了什么（唤醒时强制先核对）</label>
-          <input id="mb-park-mocked" placeholder="例如：先 mock 了列表数据与空态/错误态" value="${esc(h?.mocked || '')}" />
+          <label>${esc(t(locale, 'form.handoff.mocked'))}</label>
+          <input id="mb-park-mocked" placeholder="${esc(t(locale, 'form.handoff.mockedPlaceholder'))}" value="${esc(h?.mocked || '')}" />
         </div>
         <div class="mb-field">
-          <label>下次唤醒第一步</label>
-          <input id="mb-park-next" placeholder="核对真实接口字段，移除 mock 并执行回归验证" value="${esc(h?.nextStep || '')}" />
+          <label>${esc(t(locale, 'form.handoff.nextStep'))}</label>
+          <input id="mb-park-next" placeholder="${esc(t(locale, 'form.handoff.nextStepPlaceholder'))}" value="${esc(h?.nextStep || '')}" />
         </div>
         <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
           <input type="checkbox" id="mb-park-handoff-file" checked />
-          同步写入各功能工作区根目录的 HANDOFF.md
+          ${esc(t(locale, 'form.handoff.writeFile'))}
         </label>
         <div style="display:flex;gap:8px;justify-content:flex-end;">
-          <button type="submit" class="mb-btn warn">挂起到「等后端」</button>
+          <button type="submit" class="mb-btn warn">${esc(t(locale, 'drawer.parkMission'))}</button>
         </div>
       </form>
 
       <form class="mb-form" id="mb-resume-form">
-        <div class="mb-section-title">一键唤醒续做（自动注入断点 + 核对铁律）</div>
+        <div class="mb-section-title">${esc(
+          pickText(
+            locale,
+            '一键唤醒续做（自动注入断点 + 核对铁律）',
+            'One-Click Resume (Injects Handoff & Verification Guardrails)'
+          )
+        )}</div>
         <div class="mb-grid2">
           <div class="mb-field">
-            <label>打开目标工作区</label>
-            <select id="mb-resume-wt">${wtSelect || '<option value="">无关联工作区</option>'}</select>
+            <label>${esc(t(locale, 'form.newSession.worktree'))}</label>
+            <select id="mb-resume-wt">${wtSelect || `<option value="">${esc(t(locale, 'panel.emptyWorktrees.title'))}</option>`}</select>
           </div>
           <div class="mb-field">
-            <label>启动 Agent</label>
+            <label>${esc(t(locale, 'form.newSession.agent'))}</label>
             <select id="mb-resume-agent">${agentOpts}</select>
           </div>
         </div>
         <div class="mb-field">
-          <label>本次唤醒补充说明（可选）</label>
-          <input id="mb-resume-extra" placeholder="例如：测试环境接口已就绪，请替换 mock 开始联调" />
+          <label>${esc(pickText(locale, '本次唤醒补充说明（可选）', 'Additional Resume Note (optional)'))}</label>
+          <input id="mb-resume-extra" placeholder="${esc(
+            pickText(
+              locale,
+              '例如：测试环境接口已就绪，请替换 mock 开始联调',
+              'e.g. Staging API is ready; replace mocks and run integration checks'
+            )
+          )}" />
         </div>
         <div style="display:flex;gap:8px;justify-content:flex-end;">
-          <button type="button" class="mb-btn" id="mb-resume-only-open" ${card.worktrees.length === 0 ? 'disabled' : ''}>仅恢复状态并打开</button>
-          <button type="submit" class="mb-btn primary" ${card.worktrees.length === 0 ? 'disabled' : ''}>唤醒并带断点启 Agent</button>
+          <button type="button" class="mb-btn" id="mb-resume-only-open" ${card.worktrees.length === 0 ? 'disabled' : ''}>${esc(
+            pickText(locale, '仅恢复状态并打开', 'Resume & Open Only')
+          )}</button>
+          <button type="submit" class="mb-btn primary" ${card.worktrees.length === 0 ? 'disabled' : ''}>${esc(
+            pickText(locale, '唤醒并带断点启 Agent', 'Resume & Launch Agent')
+          )}</button>
         </div>
       </form>
     `
@@ -1597,7 +1960,9 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
     const jiraDescBlock = card.issueDescription?.trim()
       ? `
       <details class="mb-details">
-        <summary class="mb-details-summary">Jira 需求描述预览</summary>
+        <summary class="mb-details-summary">${esc(
+          pickText(locale, 'Jira 需求描述预览', 'Jira Issue Description')
+        )}</summary>
         <div class="mb-details-body">
           <pre class="mb-pre" style="max-height:220px;">${esc(card.issueDescription.trim())}</pre>
         </div>
@@ -1606,7 +1971,13 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
 
     const promptCards =
       draft.promptBlocks.length === 0
-        ? `<div class="mb-muted">暂无预设 Prompt 块，点击右上角「+ 新增 Prompt」即可添加可复用的 Agent 指令。</div>`
+        ? `<div class="mb-muted">${esc(
+            pickText(
+              locale,
+              '暂无预设 Prompt 块，点击右上角「+ 新增 Prompt 块」即可添加可复用的 Agent 指令。',
+              'No prompt blocks yet. Click "+ Add Prompt Block" to save reusable instructions for your agents.'
+            )
+          )}</div>`
         : draft.promptBlocks
             .map(
               (p, idx) => `
@@ -1617,19 +1988,29 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
                 class="mb-prompt-title-input"
                 data-prompt-title="${idx}"
                 value="${esc(p.title)}"
-                placeholder="Prompt #${idx + 1} 标题（可选）"
-                aria-label="Prompt ${idx + 1} 标题"
+                placeholder="${esc(t(locale, 'form.notes.promptTitlePlaceholder'))}"
+                aria-label="Prompt ${idx + 1}"
               />
               <div style="display:flex;gap:4px;flex-shrink:0;">
-                <button type="button" class="mb-btn sm primary" data-send-prompt-idx="${idx}" ${card.worktrees.length === 0 ? 'disabled' : ''} title="${card.worktrees.length === 0 ? '请先添加关联工作区' : '将此 Prompt 发送到选定工作区的 Agent'}">发送到 Agent</button>
-                <button type="button" class="mb-btn sm danger" data-del-prompt-idx="${idx}" title="删除此 Prompt 块">删</button>
+                <button type="button" class="mb-btn sm primary" data-send-prompt-idx="${idx}" ${card.worktrees.length === 0 ? 'disabled' : ''} title="${esc(
+                  card.worktrees.length === 0
+                    ? pickText(locale, '请先添加关联工作区', 'Add a linked worktree first')
+                    : pickText(
+                        locale,
+                        '将此 Prompt 发送到选定工作区的 Agent',
+                        'Send this prompt to the selected worktree agent'
+                      )
+                )}">${esc(t(locale, 'drawer.sendPrompt'))}</button>
+                <button type="button" class="mb-btn sm danger" data-del-prompt-idx="${idx}" title="${esc(
+                  t(locale, 'drawer.removePromptBlock')
+                )}">${esc(pickText(locale, '删', '×'))}</button>
               </div>
             </div>
             <textarea
               class="mb-autosize-sm"
               data-prompt-content="${idx}"
-              placeholder="输入可复用的 Agent Prompt 内容…"
-              aria-label="Prompt ${idx + 1} 内容"
+              placeholder="${esc(t(locale, 'form.notes.promptContentPlaceholder'))}"
+              aria-label="Prompt ${idx + 1} content"
               style="padding:6px 8px;border-radius:5px;border:1px solid var(--orca-input, var(--orca-border));background:var(--orca-card);font-family:var(--orca-font-mono, monospace);font-size:11.5px;outline:none;resize:vertical;"
             >${esc(p.content)}</textarea>
           </div>`
@@ -1637,61 +2018,101 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
             .join('')
 
     const fileHint = card.hasLocalNote
-      ? `本地文件：${card.noteFileName || `${card.key}.md`}`
-      : `按需保存：首次保存时写入 ${card.key}.md`
+      ? pickText(
+          locale,
+          `本地文件：${card.noteFileName || `${card.key}.md`}`,
+          `Local file: ${card.noteFileName || `${card.key}.md`}`
+        )
+      : pickText(
+          locale,
+          `按需保存：首次保存时写入 ${card.key}.md`,
+          `Lazy write: creates ${card.key}.md on first save`
+        )
 
     tabContent = `
       ${jiraDescBlock}
       <form class="mb-form" id="mb-note-form">
         <div class="mb-row-line">
           <div style="display:flex;align-items:center;gap:6px;">
-            <strong style="font-size:12.5px;">本地笔记 & 文档</strong>
-            <span id="mb-note-dirty-badge" class="mb-badge wait ${draft.dirty ? '' : 'mb-hidden'}">未保存</span>
+            <strong style="font-size:12.5px;">${esc(t(locale, 'form.notes.body'))}</strong>
+            <span id="mb-note-dirty-badge" class="mb-badge wait ${draft.dirty ? '' : 'mb-hidden'}">${esc(t(locale, 'drawer.unsavedBadge'))}</span>
           </div>
           <div style="display:flex;gap:6px;align-items:center;">
-            <button type="button" class="mb-btn sm" id="mb-open-note-file" data-create-missing="1" title="在编辑器或系统默认应用中打开本地 Markdown 笔记">${card.hasLocalNote ? '打开 .md' : '新建并打开 .md'}</button>
-            <button type="submit" class="mb-btn sm primary" id="mb-save-note" ${state.savingNote || !draft.dirty ? 'disabled' : ''}>${state.savingNote ? '保存中…' : '保存笔记'}</button>
+            <button type="button" class="mb-btn sm" id="mb-open-note-file" data-create-missing="1" title="${esc(
+              pickText(
+                locale,
+                '在编辑器或系统默认应用中打开本地 Markdown 笔记',
+                'Open local Markdown note in Orca or default editor'
+              )
+            )}">${esc(
+              card.hasLocalNote
+                ? t(locale, 'drawer.openNoteFile')
+                : pickText(locale, '新建并打开 .md', 'Create & Open .md')
+            )}</button>
+            <button type="submit" class="mb-btn sm primary" id="mb-save-note" ${state.savingNote || !draft.dirty ? 'disabled' : ''}>${esc(
+              state.savingNote ? t(locale, 'drawer.savingNote') : t(locale, 'drawer.saveNote')
+            )}</button>
           </div>
         </div>
         <div class="mb-field">
-          <label for="mb-note-doc-url">PRD / 文档链接（可选）</label>
+          <label for="mb-note-doc-url">${esc(t(locale, 'form.notes.docUrl'))}</label>
           <div style="display:flex;gap:6px;align-items:center;">
-            <input id="mb-note-doc-url" type="url" placeholder="https://docs.example.com/prd" value="${esc(draft.docUrl)}" />
+            <input id="mb-note-doc-url" type="url" placeholder="${esc(t(locale, 'form.notes.docUrlPlaceholder'))}" value="${esc(draft.docUrl)}" />
             ${
               draft.docUrl.trim()
-                ? `<button type="button" class="mb-btn sm" id="mb-open-draft-doc" title="在浏览器中打开此文档链接">打开</button>`
+                ? `<button type="button" class="mb-btn sm" id="mb-open-draft-doc" title="${esc(
+                    pickText(locale, '在浏览器中打开此文档链接', 'Open link in browser')
+                  )}">${esc(pickText(locale, '打开', 'Open'))}</button>`
                 : ''
             }
           </div>
         </div>
         <div class="mb-field">
-          <label for="mb-note-body">任务笔记（Markdown，Cmd/Ctrl+S 快捷保存）</label>
+          <label for="mb-note-body">${esc(
+            pickText(
+              locale,
+              '任务笔记（Markdown，Cmd/Ctrl+S 快捷保存）',
+              'Mission Notes (Markdown, Cmd/Ctrl+S to save)'
+            )
+          )}</label>
           <textarea
             id="mb-note-body"
             class="mb-autosize"
-            placeholder="记录需求要点、接口约定、排查结论…（仅保存在本地 Markdown 文件）"
+            placeholder="${esc(t(locale, 'form.notes.bodyPlaceholder'))}"
           >${esc(draft.notes)}</textarea>
         </div>
         <div class="mb-muted" style="font-size:11px;">${esc(fileHint)}</div>
       </form>
       <div>
         <div class="mb-row-line" style="margin-bottom:8px;">
-          <div class="mb-section-title" style="margin:0;">结构化 Prompt 块 (${draft.promptBlocks.length})</div>
-          <button type="button" class="mb-btn sm" id="mb-add-prompt-block">+ 新增 Prompt</button>
+          <div class="mb-section-title" style="margin:0;">${esc(
+            pickText(
+              locale,
+              `结构化 Prompt 块 (${draft.promptBlocks.length})`,
+              `Prompt Blocks (${draft.promptBlocks.length})`
+            )
+          )}</div>
+          <button type="button" class="mb-btn sm" id="mb-add-prompt-block">${esc(t(locale, 'drawer.addPromptBlock'))}</button>
         </div>
         ${
           card.worktrees.length > 0
             ? `<div class="mb-grid2" style="margin-bottom:8px;">
                  <div class="mb-field">
-                   <label for="mb-prompt-wt">目标工作区</label>
+                   <label for="mb-prompt-wt">${esc(t(locale, 'form.newSession.worktree'))}</label>
                    <select id="mb-prompt-wt">${wtSelect}</select>
                  </div>
                  <div class="mb-field">
-                   <label for="mb-prompt-agent">目标 Agent</label>
+                   <label for="mb-prompt-agent">${esc(t(locale, 'form.newSession.agent'))}</label>
                    <select id="mb-prompt-agent">${agentOpts}</select>
                  </div>
                </div>`
-            : `<div class="mb-muted" style="margin-bottom:8px;">请先在「工作区」页签为该任务添加至少一个 worktree，即可一键发送 Prompt。</div>`
+            : `<div class="mb-muted" style="margin-bottom:8px;">${esc(
+                pickText(
+                  locale,
+                  '请先在「多仓」页签为该任务添加至少一个 worktree，即可一键发送 Prompt。',
+                  'Add at least one worktree in the Worktrees tab to send prompts directly to an agent.'
+                )
+              )}</div>`
         }
         <div style="display:flex;flex-direction:column;gap:8px;">${promptCards}</div>
       </div>
@@ -1703,37 +2124,59 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
 
     const agentRows =
       visibleAgents.length === 0
-        ? `<div class="mb-muted">${
+        ? `<div class="mb-muted">${esc(
             subList.length > 0
-              ? `当前没有主会话（已隐藏 ${subList.length} 个子 Worker 会话，可点击上方开关展开）。`
-              : '当前无关联活跃或近期历史会话。'
-          }</div>`
+              ? pickText(
+                  locale,
+                  `当前没有主会话（已隐藏 ${subList.length} 个子任务会话，可点击上方开关展开）。`,
+                  `No main sessions yet (${subList.length} sub-worker sessions hidden; toggle above to inspect).`
+                )
+              : pickText(
+                  locale,
+                  '当前无关联活跃或近期历史会话。',
+                  'No active or recent agent sessions for this mission.'
+                )
+          )}</div>`
         : visibleAgents
             .map((a) => {
               const stateLabel =
                 a.state === 'working'
-                  ? '运行中'
+                  ? t(locale, 'badge.liveWorking')
                   : a.state === 'waiting' || a.state === 'blocked'
-                    ? '待回复'
+                    ? t(locale, 'badge.waitingReply')
                     : a.state === 'done'
                       ? a.terminalHandle || a.terminalId
-                        ? '已打开 · 空闲'
-                        : '已完成'
-                      : '历史'
+                        ? t(locale, 'badge.openIdle')
+                        : pickText(locale, '已完成', 'Done')
+                      : t(locale, 'badge.history')
               return `
           <div class="mb-row-card">
             <div class="mb-row-line">
               <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
                 <strong>${esc(a.agent)}</strong>
-                <span class="mb-badge ${a.isMainSession ? 'live' : ''}">${a.isMainSession ? '主会话' : '子Worker'}</span>
+                <span class="mb-badge ${a.isMainSession ? 'live' : ''}">${esc(
+                  a.isMainSession
+                    ? pickText(locale, '主会话', 'Main')
+                    : pickText(locale, '子任务', 'Worker')
+                )}</span>
                 <span class="mb-badge ${a.state === 'working' ? 'live' : a.state === 'waiting' || a.state === 'blocked' ? 'wait' : ''}">${esc(stateLabel)}</span>
                 <span class="mb-muted">· ${esc(a.repoName)}</span>
               </div>
-              <button class="mb-btn sm ${a.terminalHandle || a.terminalId ? 'primary' : ''}" data-focus-agent="${esc(a.sessionId)}" data-agent-wt="${esc(a.worktreeId)}" data-agent-kind="${esc(a.agent)}" data-term-id="${esc(a.terminalId || '')}" data-term-handle="${esc(a.terminalHandle || '')}">${a.terminalHandle || a.terminalId ? '定位终端' : '恢复会话'}</button>
+              <button class="mb-btn sm ${a.terminalHandle || a.terminalId ? 'primary' : ''}" data-focus-agent="${esc(a.sessionId)}" data-agent-wt="${esc(a.worktreeId)}" data-agent-kind="${esc(a.agent)}" data-term-id="${esc(a.terminalId || '')}" data-term-handle="${esc(a.terminalHandle || '')}">${esc(
+                a.terminalHandle || a.terminalId
+                  ? t(locale, 'drawer.focusTerminal')
+                  : t(locale, 'drawer.resumeSession')
+              )}</button>
             </div>
-            <div class="mb-mono mb-muted" style="font-size:11px;">最近活跃：${esc(formatTimeLabel(a.updatedAt))}</div>
+            <div class="mb-mono mb-muted" style="font-size:11px;">${esc(
+              pickText(
+                locale,
+                `最近活跃：${formatTimeLabel(a.updatedAt, locale)}`,
+                `Last active: ${formatTimeLabel(a.updatedAt, locale)}`
+              )
+            )}</div>
             <div style="font-weight:500;">${esc(a.title)}</div>
-            ${a.lastMessage ? `<div class="mb-muted">${esc(cleanMarkdownPreview(a.lastMessage, 180))}</div>` : ''}
+            ${a.lastMessage ? `<div class="mb-muted">${esc(cleanMarkdownPreview(a.lastMessage, locale, 180))}</div>` : ''}
           </div>`
             })
             .join('')
@@ -1743,7 +2186,9 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
         ? ''
         : `
       <div>
-        <div class="mb-section-title">关联 Orchestration Runs (${card.runs.length})</div>
+        <div class="mb-section-title">${esc(
+          pickText(locale, `关联 Orchestration Runs (${card.runs.length})`, `Orchestration Runs (${card.runs.length})`)
+        )}</div>
         <div style="display:flex;flex-direction:column;gap:6px;">
           ${card.runs
             .map(
@@ -1757,8 +2202,16 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
     const totalMainCount = Math.max(card.mainSessionCount, mainList.length)
     const sessionHeading =
       mainList.length < totalMainCount
-        ? `主会话（按时间倒序，展示最近 ${mainList.length} / 共 ${totalMainCount} 条）`
-        : `主会话（按时间倒序，共 ${totalMainCount} 条）`
+        ? pickText(
+            locale,
+            `主会话（按时间倒序，展示最近 ${mainList.length} / 共 ${totalMainCount} 条）`,
+            `Main Sessions (newest first, showing ${mainList.length} of ${totalMainCount})`
+          )
+        : pickText(
+            locale,
+            `主会话（按时间倒序，共 ${totalMainCount} 条）`,
+            `Main Sessions (newest first, ${totalMainCount} total)`
+          )
     const hasWorktrees = card.worktrees.length > 0
     const showNewSessionForm =
       hasWorktrees && (state.newSessionFormKey === card.key || totalMainCount === 0)
@@ -1768,43 +2221,65 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
           `<option value="${esc(w.workspaceListId || w.id)}" data-repo="${esc(w.repoName)}">${esc(w.repoName)} · ${esc(w.branch)}</option>`
       )
       .join('')
-    const defaultNewSessionPrompt = buildNewSessionContextPrompt(card)
+    const defaultNewSessionPrompt = buildNewSessionContextPrompt(card, locale)
     const newSessionFormHtml = showNewSessionForm
       ? `
       <form class="mb-form" id="mb-new-session-form" style="margin-bottom:10px;">
-        <div class="mb-section-title">新开独立 Agent 会话（不改动任务列与断点）</div>
+        <div class="mb-section-title">${esc(
+          pickText(
+            locale,
+            '新开独立 Agent 会话（不改动任务列与断点）',
+            'Start Independent Agent Session (keeps column & handoff intact)'
+          )
+        )}</div>
         <div class="mb-grid2">
           <div class="mb-field">
-            <label>目标工作区</label>
+            <label>${esc(t(locale, 'form.newSession.worktree'))}</label>
             <select id="mb-ns-wt">${wtSelect}</select>
           </div>
           <div class="mb-field">
-            <label>Agent</label>
+            <label>${esc(t(locale, 'form.newSession.agent'))}</label>
             <select id="mb-ns-agent">${agentOpts}</select>
           </div>
         </div>
         <div class="mb-field">
           <div class="mb-row-line">
-            <label for="mb-ns-prompt">首条 Prompt（默认带入任务背景，清空可开干净会话）</label>
-            <button type="button" class="mb-btn sm" id="mb-ns-fill-ctx" title="填入当前任务标题与关联工作区">重填任务背景</button>
+            <label for="mb-ns-prompt">${esc(t(locale, 'form.newSession.prompt'))}</label>
+            <button type="button" class="mb-btn sm" id="mb-ns-fill-ctx" title="${esc(
+              pickText(locale, '填入当前任务标题与关联工作区', 'Fill current mission title & linked worktrees')
+            )}">${esc(t(locale, 'form.newSession.fillContext'))}</button>
           </div>
-          <textarea id="mb-ns-prompt" placeholder="留空直接打开干净的新会话；或补充本次任务指令">${esc(defaultNewSessionPrompt)}</textarea>
+          <textarea id="mb-ns-prompt" placeholder="${esc(
+            pickText(
+              locale,
+              '留空直接打开干净的新会话；或补充本次任务指令',
+              'Leave blank for a clean session, or add instructions for this run'
+            )
+          )}">${esc(defaultNewSessionPrompt)}</textarea>
         </div>
         <div style="display:flex;gap:8px;justify-content:flex-end;">
           ${
             totalMainCount > 0
-              ? `<button type="button" class="mb-btn sm" id="mb-ns-cancel">收起</button>`
+              ? `<button type="button" class="mb-btn sm" id="mb-ns-cancel">${esc(pickText(locale, '收起', 'Hide'))}</button>`
               : ''
           }
-          <button type="submit" class="mb-btn sm primary" id="mb-ns-submit">新开会话并跳转</button>
+          <button type="submit" class="mb-btn sm primary" id="mb-ns-submit">${esc(t(locale, 'drawer.startNewSession'))}</button>
         </div>
       </form>`
       : !hasWorktrees
         ? `
       <div class="mb-row-card" style="margin-bottom:10px;">
         <div class="mb-row-line">
-          <span class="mb-muted">当前任务尚无关联工作区，建仓后即可直接启动 Agent 会话。</span>
-          <button type="button" class="mb-btn sm primary" id="mb-go-create-wt-agent">去建仓并启 Agent</button>
+          <span class="mb-muted">${esc(
+            pickText(
+              locale,
+              '当前任务尚无关联工作区，建仓后即可直接启动 Agent 会话。',
+              'No worktree linked yet. Create a worktree to launch an agent session.'
+            )
+          )}</span>
+          <button type="button" class="mb-btn sm primary" id="mb-go-create-wt-agent">${esc(
+            pickText(locale, '去建仓并启 Agent', 'Create Worktree & Agent')
+          )}</button>
         </div>
       </div>`
         : ''
@@ -1812,20 +2287,20 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
     tabContent = `
       <div>
         <div class="mb-row-line" style="margin-bottom:8px;">
-          <div class="mb-section-title" style="margin:0;">${sessionHeading}</div>
+          <div class="mb-section-title" style="margin:0;">${esc(sessionHeading)}</div>
           <div style="display:flex;gap:6px;align-items:center;">
             ${
               hasWorktrees && !showNewSessionForm
-                ? `<button class="mb-btn sm primary" id="mb-toggle-new-session">+ 新开会话</button>`
+                ? `<button class="mb-btn sm primary" id="mb-toggle-new-session">+ ${esc(t(locale, 'drawer.newSession'))}</button>`
                 : ''
             }
             ${
               subList.length > 0
-                ? `<button class="mb-btn sm" id="mb-toggle-subworkers">${
+                ? `<button class="mb-btn sm" id="mb-toggle-subworkers">${esc(
                     state.showSubWorkers
-                      ? `隐藏子 Worker (${subList.length})`
-                      : `展开子 Worker (+${subList.length})`
-                  }</button>`
+                      ? t(locale, 'drawer.hideSubWorkers')
+                      : t(locale, 'drawer.showSubWorkers', { count: subList.length })
+                  )}</button>`
                 : ''
             }
           </div>
@@ -1837,29 +2312,48 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
     `
   }
 
+  const promptCount =
+    state.noteDraft && state.noteDraft.missionKey === card.key
+      ? state.noteDraft.promptBlocks.length
+      : card.promptBlocks.length
+
   return `
     <aside class="mb-drawer">
       <div class="mb-drawer-head">
         <div class="mb-drawer-top">
           <div class="mb-drawer-top-left">
             <span class="mb-key" style="font-size:13px;">${esc(card.key)}</span>
-            <select id="mb-move-col" style="padding:2px 6px;border-radius:5px;border:1px solid var(--orca-border);background:var(--orca-background);font-size:12px;">
+            <select id="mb-move-col" aria-label="${esc(t(locale, 'drawer.moveColumn'))}" style="padding:2px 6px;border-radius:5px;border:1px solid var(--orca-border);background:var(--orca-background);font-size:12px;">
               ${columnOptions}
             </select>
-            <button class="mb-btn sm ${card.shippedMarked ? 'primary' : ''}" id="mb-toggle-shipped" title="显式标记上线状态，与 Git 合入校验共同决定是否可安全清理">
-              ${card.shippedMarked ? '已上线 ✓' : '标记已上线'}
+            <button class="mb-btn sm ${card.shippedMarked ? 'primary' : ''}" id="mb-toggle-shipped" title="${esc(
+              pickText(
+                locale,
+                '显式标记上线状态，与 Git 合入校验共同决定是否可安全清理',
+                'Mark shipped status; combined with Git merge checks to decide safe cleanup'
+              )
+            )}">
+              ${esc(card.shippedMarked ? t(locale, 'drawer.unmarkShipped') : t(locale, 'drawer.markShipped'))}
             </button>
           </div>
-          <button class="mb-btn sm" id="mb-close-drawer" title="收起详情面板" aria-label="收起详情面板" style="flex-shrink:0;">×</button>
+          <button class="mb-btn sm" id="mb-close-drawer" title="${esc(t(locale, 'drawer.close'))}" aria-label="${esc(t(locale, 'drawer.close'))}" style="flex-shrink:0;">×</button>
         </div>
         <div style="font-weight:600;font-size:14px;">${esc(card.title)}</div>
         <div class="mb-drawer-actions">
           <div class="mb-drawer-links">
-            ${card.jiraUrl ? `<button class="mb-btn sm" data-open-ext="${esc(card.jiraUrl)}">Jira</button>` : ''}
-            ${card.docUrl ? `<button class="mb-btn sm" data-open-ext="${esc(card.docUrl)}">PRD</button>` : ''}
-            ${card.hasLocalNote ? `<button class="mb-btn sm" id="mb-header-open-note" title="打开本地 Markdown 笔记文件">笔记 .md</button>` : ''}
+            ${card.jiraUrl ? `<button class="mb-btn sm" data-open-ext="${esc(card.jiraUrl)}">${esc(t(locale, 'drawer.openJira'))}</button>` : ''}
+            ${card.docUrl ? `<button class="mb-btn sm" data-open-ext="${esc(card.docUrl)}">${esc(t(locale, 'drawer.openPrd'))}</button>` : ''}
+            ${card.hasLocalNote ? `<button class="mb-btn sm" id="mb-header-open-note" title="${esc(
+              pickText(locale, '打开本地 Markdown 笔记文件', 'Open local Markdown note file')
+            )}">${esc(t(locale, 'drawer.openNoteFile'))}</button>` : ''}
           </div>
-          <button class="mb-btn sm danger" id="mb-delete-mission" title="只删除本地笔记与关联工作区，不影响远端 Jira" style="margin-left:auto;">删除</button>
+          <button class="mb-btn sm danger" id="mb-delete-mission" title="${esc(
+            pickText(
+              locale,
+              '只删除本地笔记与关联工作区，不影响远端 Jira',
+              'Delete local notes and linked worktrees only; remote Jira is never modified'
+            )
+          )}" style="margin-left:auto;">${esc(t(locale, 'drawer.deleteLocal'))}</button>
         </div>
         ${
           card.isZombie
@@ -1867,91 +2361,155 @@ function renderDrawerHtml(card: MissionCard, snap: BoardSnapshot): string {
             : card.jiraClosedWorkPending
               ? `<div class="mb-badge wait" style="align-self:flex-start;">${esc(
                   card.worktrees.length === 0
-                    ? `Jira 已标记「${card.issueStatus}」，本地尚未创建工作区，已保留在看板中`
+                    ? pickText(
+                        locale,
+                        `Jira 已标记「${card.issueStatus}」，本地尚未创建工作区，已保留在看板中`,
+                        `Jira is "${card.issueStatus}" with no local worktree yet; kept active on the board.`
+                      )
                     : card.allWorktreesMerged
-                      ? `Jira 已标记「${card.issueStatus}」，分支已合主干但仍有未提交/未推送改动，暂保留在当前列`
-                      : `Jira 已标记「${card.issueStatus}」，本地分支尚未全部合入主干，已保留在当前列；若已上线可点「标记已上线」移入待清理`
+                      ? pickText(
+                          locale,
+                          `Jira 已标记「${card.issueStatus}」，分支已合主干但仍有未提交/未推送改动，暂保留在当前列`,
+                          `Jira is "${card.issueStatus}". Branches are merged to main, but uncommitted or unpushed changes remain.`
+                        )
+                      : pickText(
+                          locale,
+                          `Jira 已标记「${card.issueStatus}」，本地分支尚未全部合入主干，已保留在当前列；若已上线可点「标已上线」移入待清理`,
+                          `Jira is "${card.issueStatus}", but local branches are not yet merged to main. Click "Mark Shipped" once ready for cleanup.`
+                        )
                 )}</div>`
               : card.allWorktreesMerged && !card.hasDirtyWorktree && card.worktrees.length > 0
-                ? `<div class="mb-badge live" style="align-self:flex-start;">所有关联分支已合入主干且工作区干净，可点击「标记已上线」进入清理</div>`
+                ? `<div class="mb-badge live" style="align-self:flex-start;">${esc(
+                    pickText(
+                      locale,
+                      '所有关联分支已合入主干且工作区干净，可点击「标已上线」进入清理',
+                      'All linked branches are merged to main and clean. Mark Shipped to move into Cleanup.'
+                    )
+                  )}</div>`
                 : ''
         }
       </div>
       <div class="mb-drawer-tabs">
-        <button class="mb-tab ${state.drawerTab === 'sessions' ? 'active' : ''}" data-tab="sessions">主会话 (${card.mainSessionCount})</button>
-        <button class="mb-tab ${state.drawerTab === 'worktrees' ? 'active' : ''}" data-tab="worktrees">工作区 (${card.worktrees.length})</button>
-        <button class="mb-tab ${state.drawerTab === 'handoff' ? 'active' : ''}" data-tab="handoff">挂起 / 唤醒</button>
-        <button class="mb-tab ${state.drawerTab === 'notes' ? 'active' : ''}" data-tab="notes">笔记 & Prompt (${state.noteDraft && state.noteDraft.missionKey === card.key ? state.noteDraft.promptBlocks.length : card.promptBlocks.length})<span id="mb-notes-tab-dirty" class="${state.noteDraft && state.noteDraft.missionKey === card.key && state.noteDraft.dirty ? '' : 'mb-hidden'}"> •</span></button>
+        <button class="mb-tab ${state.drawerTab === 'sessions' ? 'active' : ''}" data-tab="sessions">${esc(t(locale, 'drawer.tab.sessions', { count: card.mainSessionCount }))}</button>
+        <button class="mb-tab ${state.drawerTab === 'worktrees' ? 'active' : ''}" data-tab="worktrees">${esc(t(locale, 'drawer.tab.worktrees', { count: card.worktrees.length }))}</button>
+        <button class="mb-tab ${state.drawerTab === 'handoff' ? 'active' : ''}" data-tab="handoff">${esc(t(locale, 'drawer.tab.handoff'))}</button>
+        <button class="mb-tab ${state.drawerTab === 'notes' ? 'active' : ''}" data-tab="notes">${esc(t(locale, 'drawer.tab.notes', { count: promptCount }))}<span id="mb-notes-tab-dirty" class="${state.noteDraft && state.noteDraft.missionKey === card.key && state.noteDraft.dirty ? '' : 'mb-hidden'}"> •</span></button>
       </div>
       <div class="mb-drawer-body">${tabContent}</div>
     </aside>
   `
 }
 
-function renderConventionsModal(conventions: RepoConvention[]): string {
-  const rows = conventions
-    .map(
-      (c, i) => `
-      <div class="mb-grid2" style="grid-template-columns:1.2fr 0.8fr 1.2fr auto;align-items:center;" data-conv-row="${i}">
-        <input class="mb-conv-repo" value="${esc(c.repoName)}" placeholder="仓库名（如 web-app）" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
-        <input class="mb-conv-base" value="${esc(c.baseBranch)}" placeholder="base（如 main）" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
-        <input class="mb-conv-tpl" value="${esc(c.branchTemplate)}" placeholder="{KEY} 或 feat/{slug}" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
-        <button class="mb-btn sm danger" data-del-conv="${i}">删</button>
+function renderOnboardingBanner(locale: UiLocale): string {
+  return `
+    <section class="mb-onboarding" id="mb-onboarding-banner">
+      <div class="mb-onboarding-head">
+        <span class="mb-onboarding-title">${esc(t(locale, 'onboarding.title'))}</span>
+        <button type="button" class="mb-btn sm" id="mb-dismiss-onboarding">${esc(t(locale, 'onboarding.dismiss'))}</button>
+      </div>
+      <div class="mb-onboarding-steps">
+        <div class="mb-onboarding-step">
+          <div class="mb-onboarding-step-title">${esc(t(locale, 'onboarding.step1.title'))}</div>
+          <div class="mb-onboarding-step-desc">${esc(t(locale, 'onboarding.step1.desc'))}</div>
+          <div class="mb-onboarding-step-act">
+            <button type="button" class="mb-btn sm primary" id="mb-onboard-new-mission">${esc(t(locale, 'onboarding.action.newMission'))}</button>
+          </div>
+        </div>
+        <div class="mb-onboarding-step">
+          <div class="mb-onboarding-step-title">${esc(t(locale, 'onboarding.step2.title'))}</div>
+          <div class="mb-onboarding-step-desc">${esc(t(locale, 'onboarding.step2.desc'))}</div>
+          <div class="mb-onboarding-step-act">
+            <button type="button" class="mb-btn sm" id="mb-onboard-conventions">${esc(t(locale, 'onboarding.action.conventions'))}</button>
+          </div>
+        </div>
+        <div class="mb-onboarding-step">
+          <div class="mb-onboarding-step-title">${esc(t(locale, 'onboarding.step3.title'))}</div>
+          <div class="mb-onboarding-step-desc">${esc(t(locale, 'onboarding.step3.desc'))}</div>
+        </div>
+      </div>
+    </section>
+  `
+}
+
+function renderConventionsModal(conventions: RepoConvention[], locale: UiLocale): string {
+  const gitRepoCount = (state.snapshot?.repos ?? []).filter((r) => r.kind === 'git').length
+  const rows =
+    conventions.length === 0
+      ? `<div class="mb-hint-box">${esc(t(locale, 'modal.conventions.empty'))}</div>`
+      : `
+      <div class="mb-grid2" style="grid-template-columns:1.2fr 0.8fr 1.2fr 36px;align-items:center;font-size:11px;color:var(--orca-muted-foreground);padding:0 2px;">
+        <span>${esc(t(locale, 'modal.conventions.repoCol'))}</span>
+        <span>${esc(t(locale, 'modal.conventions.baseCol'))}</span>
+        <span>${esc(t(locale, 'modal.conventions.templateCol'))}</span>
+        <span></span>
+      </div>
+      ${conventions
+        .map(
+          (c, i) => `
+      <div class="mb-grid2" style="grid-template-columns:1.2fr 0.8fr 1.2fr 36px;align-items:center;" data-conv-row="${i}">
+        <input class="mb-conv-repo" value="${esc(c.repoName)}" placeholder="web-app" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
+        <input class="mb-conv-base" value="${esc(c.baseBranch)}" placeholder="main" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
+        <input class="mb-conv-tpl" value="${esc(c.branchTemplate)}" placeholder="{KEY} / feat/{slug}" style="padding:5px 8px;border:1px solid var(--orca-border);border-radius:5px;background:var(--orca-background);" />
+        <button type="button" class="mb-btn sm danger" data-del-conv="${i}" title="${esc(t(locale, 'drawer.removePromptBlock'))}">${esc(pickText(locale, '删', '×'))}</button>
       </div>`
-    )
-    .join('')
+        )
+        .join('')}`
 
   return `
     <div class="mb-modal-backdrop" id="mb-modal-bg">
       <div class="mb-modal">
         <div class="mb-modal-head">
-          <span>仓库分支规范表（支持 {KEY} / {key} / {slug}）</span>
-          <button class="mb-btn sm" id="mb-close-modal">关闭</button>
+          <span>${esc(t(locale, 'modal.conventions.title'))}</span>
+          <button type="button" class="mb-btn sm" id="mb-close-modal">${esc(t(locale, 'drawer.close'))}</button>
         </div>
         <div class="mb-modal-body" id="mb-conv-list">
-          <div class="mb-muted">在卡片里点击「新增 Worktree」时，会自动按这里的仓库规则预填 base 分支与合规分支名。</div>
+          <div class="mb-muted">${esc(t(locale, 'modal.conventions.desc'))}</div>
+          <div class="mb-hint-box">${esc(t(locale, 'modal.conventions.varsHint'))}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <button type="button" class="mb-btn sm primary" id="mb-autofill-conv" ${gitRepoCount === 0 ? 'disabled' : ''}>${esc(t(locale, 'modal.conventions.autofill'))}</button>
+            <button type="button" class="mb-btn sm" id="mb-add-conv-row">${esc(t(locale, 'modal.conventions.addRow'))}</button>
+          </div>
           ${rows}
-          <button class="mb-btn sm" id="mb-add-conv-row" style="align-self:flex-start;">+ 新增一条仓库规范</button>
         </div>
         <div class="mb-modal-foot">
-          <button class="mb-btn" id="mb-cancel-modal">取消</button>
-          <button class="mb-btn primary" id="mb-save-conv">保存规范</button>
+          <button type="button" class="mb-btn" id="mb-cancel-modal">${esc(t(locale, 'modal.cancel'))}</button>
+          <button type="button" class="mb-btn primary" id="mb-save-conv">${esc(t(locale, 'modal.save'))}</button>
         </div>
       </div>
     </div>
   `
 }
 
-function renderCampaignModal(): string {
+function renderNewMissionModal(locale: UiLocale): string {
   return `
     <div class="mb-modal-backdrop" id="mb-modal-bg">
       <div class="mb-modal" style="width:460px;">
         <div class="mb-modal-head">
-          <span>新建无 Jira 战役卡片</span>
-          <button class="mb-btn sm" id="mb-close-modal">关闭</button>
+          <span>${esc(t(locale, 'modal.newMission.title'))}</span>
+          <button type="button" class="mb-btn sm" id="mb-close-modal">${esc(t(locale, 'drawer.close'))}</button>
         </div>
-        <form id="mb-campaign-form">
+        <form id="mb-new-mission-form">
           <div class="mb-modal-body">
             <div class="mb-field">
-              <label>战役 Key（短英文/数字，例如 Q4-PERF / RELEASE-OPS）</label>
-              <input id="mb-camp-key" required placeholder="Q4-PERF" />
+              <label for="mb-nm-key">${esc(t(locale, 'modal.newMission.keyLabel'))}</label>
+              <input id="mb-nm-key" required placeholder="${esc(t(locale, 'modal.newMission.keyPlaceholder'))}" />
             </div>
             <div class="mb-field">
-              <label>战役标题</label>
-              <input id="mb-camp-title" required placeholder="跨仓性能优化与回归检查" />
+              <label for="mb-nm-title">${esc(t(locale, 'modal.newMission.titleLabel'))}</label>
+              <input id="mb-nm-title" required placeholder="${esc(t(locale, 'modal.newMission.titlePlaceholder'))}" />
             </div>
             <div class="mb-field">
-              <label>初始列</label>
-              <select id="mb-camp-col">
-                <option value="doing" selected>开发中</option>
-                <option value="todo">待开发</option>
-                <option value="waiting">等后端 / 挂起</option>
+              <label for="mb-nm-col">${esc(t(locale, 'modal.newMission.columnLabel'))}</label>
+              <select id="mb-nm-col">
+                <option value="doing" selected>${esc(getColumnLabel(locale, 'doing'))}</option>
+                <option value="todo">${esc(getColumnLabel(locale, 'todo'))}</option>
+                <option value="waiting">${esc(getColumnLabel(locale, 'waiting'))}</option>
               </select>
             </div>
           </div>
           <div class="mb-modal-foot">
-            <button type="button" class="mb-btn" id="mb-cancel-modal">取消</button>
-            <button type="submit" class="mb-btn primary">创建战役</button>
+            <button type="button" class="mb-btn" id="mb-cancel-modal">${esc(t(locale, 'modal.cancel'))}</button>
+            <button type="submit" class="mb-btn primary">${esc(t(locale, 'modal.newMission.submit'))}</button>
           </div>
         </form>
       </div>
@@ -1959,7 +2517,51 @@ function renderCampaignModal(): string {
   `
 }
 
-function renderDeleteMissionModal(card: MissionCard): string {
+function renderHelpModal(locale: UiLocale): string {
+  return `
+    <div class="mb-modal-backdrop" id="mb-modal-bg">
+      <div class="mb-modal" style="width:560px;">
+        <div class="mb-modal-head">
+          <span>${esc(t(locale, 'help.title'))}</span>
+          <button type="button" class="mb-btn sm" id="mb-close-modal">${esc(t(locale, 'drawer.close'))}</button>
+        </div>
+        <div class="mb-modal-body">
+          <div class="mb-section-title" style="margin-bottom:2px;">${esc(t(locale, 'help.shortcuts.title'))}</div>
+          <div style="display:flex;flex-direction:column;gap:6px;">
+            <div class="mb-kbd-row">
+              <span>${esc(t(locale, 'help.shortcuts.openBoard'))}</span>
+              <span class="mb-kbd">Mod+Shift+B</span>
+            </div>
+            <div class="mb-kbd-row">
+              <span>${esc(t(locale, 'help.shortcuts.saveNote'))}</span>
+              <span class="mb-kbd">Cmd/Ctrl+S</span>
+            </div>
+            <div class="mb-kbd-row">
+              <span>${esc(pickText(locale, '聚焦搜索框 / 切换快捷筛选 / 刷新', 'Focus search / Quick filters / Refresh'))}</span>
+              <span class="mb-kbd">/ · 1-4 · r</span>
+            </div>
+            <div class="mb-kbd-row">
+              <span>${esc(t(locale, 'help.shortcuts.closeModal'))}</span>
+              <span class="mb-kbd">Esc</span>
+            </div>
+          </div>
+          <div class="mb-section-title" style="margin-top:6px;margin-bottom:2px;">${esc(t(locale, 'help.tips.title'))}</div>
+          <ul class="mb-tip-list">
+            <li>${esc(t(locale, 'help.tips.dragPin'))}</li>
+            <li>${esc(t(locale, 'help.tips.gitBadges'))}</li>
+            <li>${esc(t(locale, 'help.tips.cleanupGuard'))}</li>
+            <li>${esc(t(locale, 'help.tips.localNotes'))}</li>
+          </ul>
+        </div>
+        <div class="mb-modal-foot">
+          <button type="button" class="mb-btn primary" id="mb-cancel-modal">${esc(t(locale, 'help.close'))}</button>
+        </div>
+      </div>
+    </div>
+  `
+}
+
+function renderDeleteMissionModal(card: MissionCard, locale: UiLocale): string {
   const featureWts = card.worktrees.filter((w) => !w.isMainWorktree)
   const mainWts = card.worktrees.filter((w) => w.isMainWorktree)
   const isDeleting = state.deletingMissionKey === card.key
@@ -1977,20 +2579,41 @@ function renderDeleteMissionModal(card: MissionCard): string {
           .map((w) => {
             const g = w.gitState
             const flags: string[] = []
-            if (!g || !g.checked) flags.push('Git 状态未核验')
-            else {
-              if (g.dirtyCount > 0) flags.push(`未提交改动 ${g.dirtyCount} 项`)
-              if (g.unpushedCount > 0) flags.push(`未推送提交 ${g.unpushedCount} 个`)
+            if (!g || !g.checked) {
+              flags.push(pickText(locale, 'Git 状态未核验', 'Git state unverified'))
+            } else {
+              if (g.dirtyCount > 0) {
+                flags.push(
+                  pickText(
+                    locale,
+                    `未提交改动 ${g.dirtyCount} 项`,
+                    `${g.dirtyCount} uncommitted`
+                  )
+                )
+              }
+              if (g.unpushedCount > 0) {
+                flags.push(
+                  pickText(
+                    locale,
+                    `未推送提交 ${g.unpushedCount} 个`,
+                    `${g.unpushedCount} unpushed`
+                  )
+                )
+              }
               if (!g.mergedToMainRef && !g.noOwnCommitsBaseRef) {
-                flags.push(g.mergedToDevelop ? '仅合入 develop，未合入主干' : '尚未合入主干')
+                flags.push(
+                  g.mergedToDevelop
+                    ? pickText(locale, '仅合入 develop，未合入主干', 'Merged to develop only')
+                    : pickText(locale, '尚未合入主干', 'Not merged to main')
+                )
               }
             }
             const flagHtml =
               flags.length > 0
                 ? `<span class="mb-badge zombie">${esc(flags.join(' · '))}</span>`
-                : `<span class="mb-badge live">工作区干净</span>`
+                : `<span class="mb-badge live">${esc(pickText(locale, '工作区干净', 'Clean'))}</span>`
             return `
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--orca-border);border-radius:6px;background:var(--orca-surface);">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;border:1px solid var(--orca-border);border-radius:6px;background:var(--orca-background);">
                 <div style="min-width:0;">
                   <div style="font-weight:600;font-size:12px;">${esc(w.repoName)}</div>
                   <div class="mb-muted" style="font-size:11px;word-break:break-all;">${esc(w.branch)}</div>
@@ -1999,7 +2622,9 @@ function renderDeleteMissionModal(card: MissionCard): string {
               </div>`
           })
           .join('')
-      : `<div class="mb-muted">无关联的非主仓工作区</div>`
+      : `<div class="mb-muted">${esc(
+          pickText(locale, '无关联的非主仓工作区', 'No linked feature worktrees')
+        )}</div>`
 
   const hasNote = Boolean(card.hasLocalNote || card.noteFilePath || card.noteFileName)
 
@@ -2007,8 +2632,8 @@ function renderDeleteMissionModal(card: MissionCard): string {
     <div class="mb-modal-backdrop" id="mb-modal-bg">
       <div class="mb-modal" style="width:520px;">
         <div class="mb-modal-head">
-          <span>确认删除本地任务？</span>
-          <button class="mb-btn sm" id="mb-close-modal" title="取消" aria-label="取消">×</button>
+          <span>${esc(t(locale, 'modal.delete.title'))}</span>
+          <button type="button" class="mb-btn sm" id="mb-close-modal" title="${esc(t(locale, 'modal.cancel'))}" aria-label="${esc(t(locale, 'modal.cancel'))}">×</button>
         </div>
         <div class="mb-modal-body">
           <div style="display:flex;flex-direction:column;gap:4px;">
@@ -2017,39 +2642,76 @@ function renderDeleteMissionModal(card: MissionCard): string {
           </div>
 
           <div style="display:flex;flex-direction:column;gap:6px;">
-            <div style="font-size:12px;font-weight:600;">将直接永久删除以下本地内容（不进系统回收站）：</div>
+            <div style="font-size:12px;font-weight:600;">${esc(
+              pickText(
+                locale,
+                '将直接永久删除以下本地内容（不进系统回收站）：',
+                'The following local items will be permanently removed (bypassing Trash):'
+              )
+            )}</div>
             ${
               hasNote
-                ? `<div style="padding:8px 10px;border:1px solid var(--orca-border);border-radius:6px;background:var(--orca-surface);font-size:12px;">
-                    <div><strong>本地笔记文件</strong>：${esc(card.noteFileName || `${card.key}.md`)}</div>
-                    <div class="mb-muted" style="margin-top:2px;">将永久删除该本地 Markdown 笔记及预设 Prompt 块，不会放入系统回收站。</div>
+                ? `<div style="padding:8px 10px;border:1px solid var(--orca-border);border-radius:6px;background:var(--orca-background);font-size:12px;">
+                    <div><strong>${esc(pickText(locale, '本地笔记文件', 'Local note file'))}</strong>: ${esc(card.noteFileName || `${card.key}.md`)}</div>
+                    <div class="mb-muted" style="margin-top:2px;">${esc(
+                      pickText(
+                        locale,
+                        '将永久删除该本地 Markdown 笔记及预设 Prompt 块，不会放入系统回收站。',
+                        'Permanently deletes this local Markdown note and its saved prompt blocks.'
+                      )
+                    )}</div>
                   </div>`
-                : `<div class="mb-muted">无关联的本地笔记文件。</div>`
+                : `<div class="mb-muted">${esc(pickText(locale, '无关联的本地笔记文件。', 'No local note file found.'))}</div>`
             }
             <div style="display:flex;flex-direction:column;gap:6px;">
-              <div style="font-size:12px;font-weight:600;">关联工作区（${featureWts.length} 个将被移除）</div>
+              <div style="font-size:12px;font-weight:600;">${esc(
+                t(locale, 'modal.delete.forceWorktrees', { count: featureWts.length })
+              )}</div>
               ${wtRows}
             </div>
             ${
               riskyWts.length > 0
-                ? `<div class="mb-badge zombie" style="white-space:normal;line-height:1.45;">注意：有 ${riskyWts.length} 个工作区存在未提交改动、未推送提交或尚未合入主干。点击「确认删除」将强制移除这些本地工作区且无法恢复。</div>`
+                ? `<div class="mb-badge zombie" style="white-space:normal;line-height:1.45;">${esc(
+                    pickText(
+                      locale,
+                      `注意：有 ${riskyWts.length} 个工作区存在未提交改动、未推送提交或尚未合入主干。点击「确认删除本地数据」将强制移除这些本地工作区且无法恢复。`,
+                      `Warning: ${riskyWts.length} worktree(s) have uncommitted changes, unpushed commits, or unmerged branches. Confirming will force-remove them permanently.`
+                    )
+                  )}</div>`
                 : ''
             }
             ${
               mainWts.length > 0
-                ? `<div class="mb-muted">另有 ${mainWts.length} 个主仓工作区（仅解除关联，绝不会删除主仓）。</div>`
+                ? `<div class="mb-muted">${esc(
+                    pickText(
+                      locale,
+                      `另有 ${mainWts.length} 个主仓工作区（仅解除关联，绝不会删除主仓）。`,
+                      `${mainWts.length} main branch worktree(s) will only be unlinked and never deleted.`
+                    )
+                  )}</div>`
                 : ''
             }
           </div>
 
           <div class="mb-muted" style="font-size:11px;line-height:1.5;border-top:1px solid var(--orca-border);padding-top:8px;">
-            仅删除本地工作区与本地笔记文件，绝不会修改远端 Jira。${card.source === 'jira' ? '如果该任务仍命中你的 Jira JQL 筛选条件，下次同步会重新拉回此卡片。' : ''}
+            ${esc(t(locale, 'modal.delete.desc', { key: card.key }))}
+            ${
+              card.source === 'jira'
+                ? ` ${esc(
+                    pickText(
+                      locale,
+                      '如果该任务仍命中你的 Jira JQL 筛选条件，下次同步会重新拉回此卡片。',
+                      'If this issue still matches your Jira JQL filter, it will reappear on the next sync.'
+                    )
+                  )}`
+                : ''
+            }
           </div>
         </div>
         <div class="mb-modal-foot">
-          <button type="button" class="mb-btn" id="mb-cancel-modal" ${isDeleting ? 'disabled' : ''}>取消</button>
+          <button type="button" class="mb-btn" id="mb-cancel-modal" ${isDeleting ? 'disabled' : ''}>${esc(t(locale, 'modal.cancel'))}</button>
           <button type="button" class="mb-btn danger" id="mb-confirm-delete-mission" data-delete-key="${esc(card.key)}" ${isDeleting ? 'disabled' : ''}>
-            ${isDeleting ? '删除中…' : '确认删除'}
+            ${esc(isDeleting ? t(locale, 'modal.delete.deleting') : t(locale, 'modal.delete.confirm'))}
           </button>
         </div>
       </div>
@@ -2060,33 +2722,36 @@ function renderDeleteMissionModal(card: MissionCard): string {
 function mountShell(): void {
   const root = document.getElementById('app')
   if (!root) return
+  const locale = getLocale()
   root.innerHTML = `
     <div class="mb-shell">
       <header class="mb-topbar">
         <div class="mb-brand">
-          <span class="mb-brand-title">Mission Board</span>
+          <span class="mb-brand-title">${esc(t(locale, 'app.title'))}</span>
           <span class="mb-brand-meta" id="mb-meta"></span>
         </div>
         <input
           id="mb-search"
           class="mb-search"
           type="search"
-          placeholder="搜索 Jira Key、标题、仓库、分支… (/)"
+          placeholder="${esc(t(locale, 'topbar.searchPlaceholder'))}"
           value="${esc(state.search)}"
         />
         <div class="mb-filters" id="mb-filters">
-          <button class="mb-filter-btn" data-filter="all" title="快捷键 1">全部</button>
-          <button class="mb-filter-btn" data-filter="with-wt" title="快捷键 2">有工作区</button>
-          <button class="mb-filter-btn" data-filter="live-agent" title="快捷键 3">开着会话</button>
-          <button class="mb-filter-btn" data-filter="waiting" title="快捷键 4">仅等后端</button>
+          <button class="mb-filter-btn" data-filter="all" title="1">${esc(t(locale, 'filter.all'))}</button>
+          <button class="mb-filter-btn" data-filter="with-wt" title="2">${esc(t(locale, 'filter.withWt'))}</button>
+          <button class="mb-filter-btn" data-filter="live-agent" title="3">${esc(t(locale, 'filter.liveAgent'))}</button>
+          <button class="mb-filter-btn" data-filter="waiting" title="4">${esc(t(locale, 'filter.waiting'))}</button>
         </div>
         <div class="mb-actions">
-          <button class="mb-btn" id="mb-new-campaign">+ 新建战役</button>
-          <button class="mb-btn" id="mb-open-conv">仓库规范</button>
-          <button class="mb-btn primary" id="mb-refresh" title="快捷键 r">刷新</button>
+          <button class="mb-btn" id="mb-new-mission">${esc(t(locale, 'topbar.newMission'))}</button>
+          <button class="mb-btn" id="mb-open-conv">${esc(t(locale, 'topbar.conventions'))}</button>
+          <button class="mb-btn icon" id="mb-open-help" title="${esc(t(locale, 'topbar.help'))}" aria-label="${esc(t(locale, 'topbar.help'))}">?</button>
+          <button class="mb-btn primary" id="mb-refresh" title="r">${esc(t(locale, 'topbar.refresh'))}</button>
         </div>
       </header>
       <div id="mb-warnbar-host"></div>
+      <div id="mb-onboarding-host"></div>
       <div id="mb-closed-matches-host"></div>
       <main class="mb-main">
         <div class="mb-board" id="mb-board"></div>
@@ -2099,33 +2764,94 @@ function mountShell(): void {
 }
 
 function renderTopbar(): void {
+  const locale = getLocale()
   const snap = state.snapshot
+
+  const searchEl = document.getElementById('mb-search') as HTMLInputElement | null
+  if (searchEl) {
+    searchEl.placeholder = `${t(locale, 'topbar.searchPlaceholder')} (/)`
+  }
+
+  const filterLabels: Record<QuickFilter, { label: string; key: string }> = {
+    all: { label: t(locale, 'filter.all'), key: '1' },
+    'with-wt': { label: t(locale, 'filter.withWt'), key: '2' },
+    'live-agent': { label: t(locale, 'filter.liveAgent'), key: '3' },
+    waiting: { label: t(locale, 'filter.waiting'), key: '4' }
+  }
+  document.querySelectorAll<HTMLElement>('#mb-filters [data-filter]').forEach((btn) => {
+    const f = btn.dataset.filter as QuickFilter | undefined
+    if (f && filterLabels[f]) {
+      btn.textContent = filterLabels[f].label
+      btn.title = pickText(locale, `快捷键 ${filterLabels[f].key}`, `Shortcut ${filterLabels[f].key}`)
+      btn.classList.toggle('active', f === state.filter)
+    }
+  })
+
+  const newMissionBtn = document.getElementById('mb-new-mission')
+  if (newMissionBtn) newMissionBtn.textContent = t(locale, 'topbar.newMission')
+
+  const convBtn = document.getElementById('mb-open-conv')
+  if (convBtn) convBtn.textContent = t(locale, 'topbar.conventions')
+
+  const helpBtn = document.getElementById('mb-open-help')
+  if (helpBtn) {
+    helpBtn.title = t(locale, 'topbar.help')
+    helpBtn.setAttribute('aria-label', t(locale, 'topbar.help'))
+  }
+
   const metaEl = document.getElementById('mb-meta')
   if (metaEl) {
     if (snap) {
       const diag = snap.diagnostics
-      const jiraText = diag.jiraEnabled
-        ? diag.jiraConnected
-          ? `Jira ${diag.jiraIssueCount} 单`
-          : 'Jira 未连接'
-        : '本地模式'
-      const noteText = diag.localNoteCount > 0 ? ` · 笔记 ${diag.localNoteCount} 篇` : ''
-      metaEl.textContent = `${snap.stats.totalMissions} 任务 · ${snap.stats.totalWorktrees} 工作区 · 开着会话 ${snap.stats.openAgents}（执行 ${snap.stats.activeAgents}${
-        snap.stats.waitingAgents > 0 ? ` · 待回复 ${snap.stats.waitingAgents}` : ''
-      }） · ${jiraText}${noteText}`
+      const coreStats = t(locale, 'topbar.stats', {
+        missions: snap.stats.totalMissions,
+        worktrees: snap.stats.totalWorktrees,
+        agents: snap.stats.openAgents
+      })
+      const activeDetail =
+        snap.stats.activeAgents > 0 || snap.stats.waitingAgents > 0
+          ? pickText(
+              locale,
+              `（执行 ${snap.stats.activeAgents}${snap.stats.waitingAgents > 0 ? ` · 待回复 ${snap.stats.waitingAgents}` : ''}）`,
+              ` (${snap.stats.activeAgents} working${snap.stats.waitingAgents > 0 ? ` · ${snap.stats.waitingAgents} waiting` : ''})`
+            )
+          : ''
+      const noteText =
+        diag.localNoteCount > 0
+          ? pickText(
+              locale,
+              ` · 笔记 ${diag.localNoteCount} 篇`,
+              ` · ${diag.localNoteCount} ${diag.localNoteCount === 1 ? 'note' : 'notes'}`
+            )
+          : ''
+
+      let jiraHtml = ''
+      if (diag.jiraEnabled) {
+        if (diag.jiraConnected) {
+          jiraHtml = `<span>· Jira ${diag.jiraIssueCount}</span>`
+        } else {
+          const hint = t(locale, 'topbar.jiraDisconnectedHint')
+          jiraHtml = `<button type="button" class="mb-badge wait mb-badge-btn" id="mb-jira-status-hint" title="${esc(hint)}">${esc(t(locale, 'topbar.jiraDisconnected'))} ⓘ</button>`
+        }
+      } else {
+        jiraHtml = `<span class="mb-badge">${esc(t(locale, 'topbar.localOnlyMode'))}</span>`
+      }
+
+      metaEl.innerHTML = `<span>${esc(`${coreStats}${activeDetail}${noteText}`)}</span>${jiraHtml}`
     } else {
-      metaEl.textContent = state.loading ? '正在聚合 Orca 与 Jira 数据...' : ''
+      metaEl.textContent = state.loading ? t(locale, 'board.loading') : ''
     }
   }
-
-  document.querySelectorAll<HTMLElement>('#mb-filters [data-filter]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.filter === state.filter)
-  })
 
   const refreshBtn = document.getElementById('mb-refresh') as HTMLButtonElement | null
   if (refreshBtn) {
     refreshBtn.disabled = state.loading
-    refreshBtn.textContent = state.hasPendingUpdate ? '有更新 · 刷新' : '刷新'
+    refreshBtn.title = pickText(locale, '快捷键 r', 'Shortcut r')
+    refreshBtn.textContent = state.hasPendingUpdate
+      ? t(locale, 'topbar.pendingUpdate')
+      : state.loading
+        ? t(locale, 'topbar.refreshing')
+        : t(locale, 'topbar.refresh')
     refreshBtn.classList.toggle('warn', state.hasPendingUpdate)
     refreshBtn.classList.toggle('primary', !state.hasPendingUpdate)
   }
@@ -2134,19 +2860,29 @@ function renderTopbar(): void {
 function renderWarnbar(): void {
   const host = document.getElementById('mb-warnbar-host')
   if (!host) return
+  const locale = getLocale()
   const warnings = state.snapshot?.diagnostics.warnings ?? []
   if (state.error) {
-    host.innerHTML = `<div class="mb-warnbar">加载失败：${esc(state.error)}</div>`
+    host.innerHTML = `<div class="mb-warnbar">${esc(
+      pickText(locale, `加载失败：${state.error}`, `Failed to load: ${state.error}`)
+    )}</div>`
   } else if (warnings.length > 0) {
-    host.innerHTML = `<div class="mb-warnbar">${esc(warnings.join(' ｜ '))}</div>`
+    host.innerHTML = `<div class="mb-warnbar">${esc(warnings.join(' | '))}</div>`
   } else {
     host.innerHTML = ''
   }
 }
 
+function renderOnboarding(): void {
+  const host = document.getElementById('mb-onboarding-host')
+  if (!host) return
+  host.innerHTML = shouldShowOnboarding() ? renderOnboardingBanner(getLocale()) : ''
+}
+
 function renderClosedMatches(): void {
   const host = document.getElementById('mb-closed-matches-host')
   if (!host) return
+  const locale = getLocale()
   const q = state.search.trim().toLowerCase()
   const closed = state.snapshot?.closedIssues ?? []
   if (!q || closed.length === 0) {
@@ -2162,7 +2898,7 @@ function renderClosedMatches(): void {
   }
   host.innerHTML = `
     <div class="mb-closed-bar">
-      <div class="mb-closed-head">命中 ${matches.length} 条已关闭 Jira 任务（若仍有未完成的本地收尾工作，可一键拉回看板继续跟进）：</div>
+      <div class="mb-closed-head">${esc(t(locale, 'board.closedMatchesHeader', { count: matches.length }))}</div>
       <div class="mb-closed-list">
         ${matches
           .map(
@@ -2171,8 +2907,8 @@ function renderClosedMatches(): void {
             <span class="mb-key">${esc(n.key)}</span>
             <span class="mb-badge wait">${esc(n.status)}</span>
             <span class="mb-closed-summary" title="${esc(n.summary)}">${esc(n.summary)}</span>
-            <button class="mb-btn sm" data-reopen-key="${esc(n.key)}" data-reopen-col="todo">拉回待开发</button>
-            <button class="mb-btn sm primary" data-reopen-key="${esc(n.key)}" data-reopen-col="doing">拉回开发中</button>
+            <button class="mb-btn sm" data-reopen-key="${esc(n.key)}" data-reopen-col="todo">${esc(t(locale, 'board.reopenTodo'))}</button>
+            <button class="mb-btn sm primary" data-reopen-key="${esc(n.key)}" data-reopen-col="doing">${esc(t(locale, 'board.reopenDoing'))}</button>
           </div>`
           )
           .join('')}
@@ -2184,13 +2920,16 @@ function renderClosedMatches(): void {
 function renderBoard(): void {
   const boardEl = document.getElementById('mb-board')
   if (!boardEl) return
+  const locale = getLocale()
+  const columns = getColumnsMeta(locale)
   const saved = captureBoardScroll()
   const snap = state.snapshot
   const filtered = snap ? snap.missions.filter(matchesFilters) : []
 
-  boardEl.innerHTML = COLUMNS.map((col) => {
-    const items = filtered.filter((m) => m.column === col.id)
-    return `
+  boardEl.innerHTML = columns
+    .map((col) => {
+      const items = filtered.filter((m) => m.column === col.id)
+      return `
       <section class="mb-col" data-col-id="${col.id}" style="--col-accent:${col.accent};">
         <div class="mb-col-head">
           <div class="mb-col-title">${esc(col.label)}</div>
@@ -2198,11 +2937,12 @@ function renderBoard(): void {
         </div>
         <div class="mb-col-hint">${esc(col.hint)}</div>
         <div class="mb-col-body" data-col-id="${col.id}">
-          ${items.length > 0 ? items.map(renderCardHtml).join('') : `<div class="mb-empty">暂无任务（可拖拽卡片至此列）</div>`}
+          ${items.length > 0 ? items.map(renderCardHtml).join('') : `<div class="mb-empty">${esc(t(locale, 'board.emptyColumn'))}</div>`}
         </div>
       </section>
     `
-  }).join('')
+    })
+    .join('')
 
   restoreBoardScroll(saved)
 }
@@ -2220,18 +2960,22 @@ function renderDrawer(): void {
 function renderModal(): void {
   const host = document.getElementById('mb-modal-host')
   if (!host) return
+  const locale = getLocale()
   if (state.deleteModalKey && state.snapshot) {
     const card = state.snapshot.missions.find((m) => m.key === state.deleteModalKey)
     if (card) {
-      host.innerHTML = renderDeleteMissionModal(card)
+      host.innerHTML = renderDeleteMissionModal(card, locale)
       return
     }
     state.deleteModalKey = null
   }
   if (state.showConventionsModal && state.snapshot) {
-    host.innerHTML = renderConventionsModal(state.snapshot.conventions)
-  } else if (state.showCampaignModal) {
-    host.innerHTML = renderCampaignModal()
+    const draft = state.conventionsDraft ?? state.snapshot.conventions
+    host.innerHTML = renderConventionsModal(draft, locale)
+  } else if (state.showNewMissionModal) {
+    host.innerHTML = renderNewMissionModal(locale)
+  } else if (state.showHelpModal) {
+    host.innerHTML = renderHelpModal(locale)
   } else {
     host.innerHTML = ''
   }
@@ -2252,12 +2996,19 @@ function launchNewSession(params: {
   agent?: string
   prompt?: string
 }): void {
+  const locale = getLocale()
   const guardKey = `${params.worktreeId}:${params.agent || ''}`
   if (state.launchingSessionKey === guardKey) return
   state.launchingSessionKey = guardKey
   const agentLabel = params.agent || getDefaultAgent()
-  const repoLabel = params.repoName || '目标工作区'
-  showToast(`正在 ${repoLabel} 新开 ${agentLabel} 会话…`)
+  const repoLabel = params.repoName || t(locale, 'worker.targetWorkspaceFallback')
+  showToast(
+    pickText(
+      locale,
+      `正在 ${repoLabel} 新开 ${agentLabel} 会话…`,
+      `Starting ${agentLabel} session in ${repoLabel}…`
+    )
+  )
   void orca.plugin
     .request('mission.newSession', {
       ...(params.missionKey ? { missionKey: params.missionKey } : {}),
@@ -2267,16 +3018,21 @@ function launchNewSession(params: {
     })
     .then((res) => {
       if (!res?.ok) {
-        showToast(res?.message || '新开会话失败', 'err')
+        showToast(res?.message || t(locale, 'worker.newSessionFailed'), 'err')
         return
       }
       if (params.missionKey && state.newSessionFormKey === params.missionKey) {
         state.newSessionFormKey = null
       }
-      showToast(`已在 ${repoLabel} 新开 ${res.agent} 会话`)
+      showToast(t(locale, 'worker.newSessionStarted', { repo: repoLabel, agent: res.agent }))
       return loadSnapshot(true, true)
     })
-    .catch((err: Error) => showToast(`新开会话失败：${err.message || err}`, 'err'))
+    .catch((err: Error) =>
+      showToast(
+        `${t(locale, 'worker.newSessionFailed')}: ${err.message || err}`,
+        'err'
+      )
+    )
     .finally(() => {
       if (state.launchingSessionKey === guardKey) {
         state.launchingSessionKey = null
@@ -2285,6 +3041,7 @@ function launchNewSession(params: {
 }
 
 function focusAgentFromEl(el: HTMLElement): void {
+  const locale = getLocale()
   const sessionId = el.dataset.focusAgent || el.dataset.jumpAgent || undefined
   const worktreeId = el.dataset.agentWt || ''
   const agent = el.dataset.agentKind || undefined
@@ -2302,16 +3059,19 @@ function focusAgentFromEl(el: HTMLElement): void {
     .then((res) => {
       const label =
         res?.action === 'switched-terminal' || res?.action === 'focused-terminal'
-          ? '已定位到运行中的会话终端'
+          ? pickText(locale, '已定位到运行中的会话终端', 'Focused running session terminal')
           : res?.action === 'resumed-session'
-            ? '已恢复历史会话'
-            : '已切换到对应工作区'
+            ? pickText(locale, '已恢复历史会话', 'Resumed session history')
+            : pickText(locale, '已切换到对应工作区', 'Switched to workspace')
       showToast(label)
     })
-    .catch((err: Error) => showToast(`跳转失败：${err.message || err}`, 'err'))
+    .catch((err: Error) =>
+      showToast(pickText(locale, `跳转失败：${err.message || err}`, `Focus failed: ${err.message || err}`), 'err')
+    )
 }
 
 async function saveCurrentNoteDraft(): Promise<boolean> {
+  const locale = getLocale()
   const card = getSelectedCard()
   if (!card || !state.noteDraft || state.noteDraft.missionKey !== card.key || state.savingNote) {
     return false
@@ -2335,7 +3095,10 @@ async function saveCurrentNoteDraft(): Promise<boolean> {
       promptBlocks
     })
     if (!res?.ok) {
-      showToast(res?.message || '保存笔记失败', 'err')
+      showToast(
+        res?.message || pickText(locale, '保存笔记失败', 'Failed to save note'),
+        'err'
+      )
       return false
     }
     state.savingNote = false
@@ -2350,11 +3113,18 @@ async function saveCurrentNoteDraft(): Promise<boolean> {
       })),
       dirty: false
     }
-    showToast(res.deleted ? '已清空并移除空笔记文件' : '已保存本地 Markdown 笔记')
+    showToast(res.deleted ? t(locale, 'note.clearedDeleted') : t(locale, 'note.saved'))
     await loadSnapshot(false, false)
     return true
   } catch (err) {
-    showToast(`保存失败：${err instanceof Error ? err.message : String(err)}`, 'err')
+    showToast(
+      pickText(
+        locale,
+        `保存失败：${err instanceof Error ? err.message : String(err)}`,
+        `Save failed: ${err instanceof Error ? err.message : String(err)}`
+      ),
+      'err'
+    )
     return false
   } finally {
     state.savingNote = false
@@ -2363,6 +3133,7 @@ async function saveCurrentNoteDraft(): Promise<boolean> {
 }
 
 async function openMissionNoteFile(missionKey: string, createIfMissing = true): Promise<void> {
+  const locale = getLocale()
   if (state.noteDraft && state.noteDraft.missionKey === missionKey && state.noteDraft.dirty) {
     const saved = await saveCurrentNoteDraft()
     if (!saved) return
@@ -2373,19 +3144,27 @@ async function openMissionNoteFile(missionKey: string, createIfMissing = true): 
       createIfMissing
     })
     if (!res?.ok) {
-      showToast(res?.message || '打开笔记文件失败', 'err')
+      showToast(res?.message || t(locale, 'worker.openNoteFailed'), 'err')
       return
     }
-    showToast(res.message || '已打开本地笔记文件')
+    showToast(res.message || t(locale, 'worker.openedNoteFile'))
     if (createIfMissing) {
       await loadSnapshot(false, false)
     }
   } catch (err) {
-    showToast(`打开失败：${err instanceof Error ? err.message : String(err)}`, 'err')
+    showToast(
+      pickText(
+        locale,
+        `打开失败：${err instanceof Error ? err.message : String(err)}`,
+        `Open failed: ${err instanceof Error ? err.message : String(err)}`
+      ),
+      'err'
+    )
   }
 }
 
 function moveCardToColumn(missionKey: string, column: MissionColumnId): void {
+  const locale = getLocale()
   const card = state.snapshot?.missions.find((m) => m.key === missionKey)
   if (!card || card.column === column) return
   const prevColumn = card.column
@@ -2397,15 +3176,20 @@ function moveCardToColumn(missionKey: string, column: MissionColumnId): void {
   void orca.plugin
     .request('mission.moveColumn', { missionKey, column })
     .then(() => {
-      const colLabel = COLUMNS.find((c) => c.id === column)?.label ?? column
-      showToast(`已移动 ${missionKey} 到「${colLabel}」`)
+      const colLabel = getColumnLabel(locale, column)
+      showToast(
+        pickText(locale, `已移动 ${missionKey} 到「${colLabel}」`, `Moved ${missionKey} to "${colLabel}"`)
+      )
       return loadSnapshot(false, true)
     })
     .catch((err: Error) => {
       card.column = prevColumn
       renderBoard()
       if (state.selectedKey === missionKey) renderDrawer()
-      showToast(`移动失败：${err.message || err}`, 'err')
+      showToast(
+        pickText(locale, `移动失败：${err.message || err}`, `Move failed: ${err.message || err}`),
+        'err'
+      )
     })
 }
 
@@ -2487,6 +3271,7 @@ function bindDelegatedEvents(): void {
   root.addEventListener('click', (e) => {
     const target = e.target as HTMLElement | null
     if (!target) return
+    const locale = getLocale()
 
     const filterBtn = target.closest<HTMLElement>('[data-filter]')
     if (filterBtn?.dataset.filter) {
@@ -2497,22 +3282,35 @@ function bindDelegatedEvents(): void {
       return
     }
 
+    if (target.closest('#mb-jira-status-hint')) {
+      showToast(t(locale, 'topbar.jiraDisconnectedHint'), 'ok', 6000)
+      return
+    }
+
+    if (target.closest('#mb-dismiss-onboarding')) {
+      state.onboardingDismissed = true
+      saveOnboardingDismissed()
+      renderOnboarding()
+      return
+    }
+
+    if (target.closest('#mb-onboard-new-mission') || target.closest('#mb-new-mission')) {
+      openNewMissionModal()
+      return
+    }
+
+    if (target.closest('#mb-onboard-conventions') || target.closest('#mb-open-conv')) {
+      openConventionsModal()
+      return
+    }
+
+    if (target.closest('#mb-open-help')) {
+      openHelpModal()
+      return
+    }
+
     if (target.closest('#mb-refresh')) {
       void loadSnapshot(true)
-      return
-    }
-
-    if (target.closest('#mb-open-conv')) {
-      state.showConventionsModal = true
-      renderModal()
-      return
-    }
-
-    if (target.closest('#mb-new-campaign')) {
-      state.showCampaignModal = true
-      renderModal()
-      const keyInput = document.getElementById('mb-camp-key') as HTMLInputElement | null
-      keyInput?.focus()
       return
     }
 
@@ -2520,16 +3318,21 @@ function bindDelegatedEvents(): void {
     if (reopenEl?.dataset.reopenKey && reopenEl.dataset.reopenCol) {
       const missionKey = reopenEl.dataset.reopenKey
       const column = reopenEl.dataset.reopenCol as MissionColumnId
-      const colLabel = COLUMNS.find((c) => c.id === column)?.label ?? column
+      const colLabel = getColumnLabel(locale, column)
       void orca.plugin
         .request('mission.moveColumn', { missionKey, column })
         .then(() => {
           state.selectedKey = missionKey
           state.noteDraft = null
-          showToast(`已将 ${missionKey} 拉回「${colLabel}」`)
+          showToast(t(locale, 'worker.reopenedToast', { key: missionKey, column: colLabel }))
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`拉回失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `拉回失败：${err.message || err}`, `Move failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2539,8 +3342,13 @@ function bindDelegatedEvents(): void {
       const workspaceId = openWtEl.dataset.openWt
       void orca.plugin
         .request('worktree.open', { workspaceId })
-        .then(() => showToast('已切换到目标工作区'))
-        .catch((err: Error) => showToast(`切换失败：${err.message || err}`, 'err'))
+        .then(() => showToast(pickText(locale, '已切换到目标工作区', 'Switched to workspace')))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `切换失败：${err.message || err}`, `Switch failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2617,7 +3425,16 @@ function bindDelegatedEvents(): void {
         .then((detail) => {
           state.gitDetailByWt[wtId] = detail
         })
-        .catch((err: Error) => showToast(`读取提交失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(
+              locale,
+              `读取提交失败：${err.message || err}`,
+              `Failed to load Git detail: ${err.message || err}`
+            ),
+            'err'
+          )
+        )
         .finally(() => {
           state.gitDetailLoadingWtId = null
           renderDrawer()
@@ -2631,8 +3448,15 @@ function bindDelegatedEvents(): void {
       const wtId = openChangesEl.dataset.openChanges
       void orca.plugin
         .request('worktree.openChanges', { worktreeId: wtId })
-        .then((res) => showToast(res?.message || '已打开变更 Diff'))
-        .catch((err: Error) => showToast(`打开失败：${err.message || err}`, 'err'))
+        .then((res) =>
+          showToast(res?.message || pickText(locale, '已打开变更 Diff', 'Opened changes diff'))
+        )
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `打开失败：${err.message || err}`, `Open failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2643,8 +3467,15 @@ function bindDelegatedEvents(): void {
       const filePath = openFileDiffEl.dataset.filePath
       void orca.plugin
         .request('worktree.openChanges', { worktreeId: wtId, filePath })
-        .then((res) => showToast(res?.message || `已打开 ${filePath}`))
-        .catch((err: Error) => showToast(`打开失败：${err.message || err}`, 'err'))
+        .then((res) =>
+          showToast(res?.message || t(locale, 'worker.openedFileDiff', { filePath }))
+        )
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `打开失败：${err.message || err}`, `Open failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2662,7 +3493,13 @@ function bindDelegatedEvents(): void {
             renderDrawer()
           }
         }, 4500)
-        showToast('请再次点击「确认移除？」执行安全清理（4 秒后自动取消）')
+        showToast(
+          pickText(
+            locale,
+            '请再次点击「确认清理？」执行安全清理（4 秒后自动取消）',
+            'Click "Confirm Cleanup?" again to remove this worktree (auto-cancels in 4s)'
+          )
+        )
         return
       }
       state.confirmCleanWtId = null
@@ -2670,7 +3507,13 @@ function bindDelegatedEvents(): void {
         window.clearTimeout(confirmCleanTimer)
         confirmCleanTimer = null
       }
-      showToast('正在核验 Git 状态并安全清理工作区…')
+      showToast(
+        pickText(
+          locale,
+          '正在核验 Git 状态并安全清理工作区…',
+          'Verifying Git state and cleaning worktree…'
+        )
+      )
       void orca.plugin
         .request('mission.cleanupWorktree', { worktreeId })
         .then((res) => {
@@ -2692,13 +3535,18 @@ function bindDelegatedEvents(): void {
                   renderDrawer()
                 })
             }
-            showToast(res?.message || '已拦截清理', 'err')
+            showToast(res?.message || pickText(locale, '已拦截清理', 'Cleanup blocked'), 'err')
             return loadSnapshot(true)
           }
-          showToast(res?.message || '工作区已安全移除', 'ok')
+          showToast(res?.message || t(locale, 'cleanup.removedOk'), 'ok')
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`清理失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `清理失败：${err.message || err}`, `Cleanup failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2790,13 +3638,19 @@ function bindDelegatedEvents(): void {
           }
           renderModal()
           renderDrawer()
-          showToast(res?.message || '已删除本地任务', res?.ok ? 'ok' : 'err')
+          showToast(
+            res?.message || pickText(locale, '已删除本地任务', 'Deleted local mission data'),
+            res?.ok ? 'ok' : 'err'
+          )
           return loadSnapshot(true, true)
         })
         .catch((err: Error) => {
           state.deletingMissionKey = null
           renderModal()
-          showToast(`删除失败：${err.message || err}`, 'err')
+          showToast(
+            pickText(locale, `删除失败：${err.message || err}`, `Delete failed: ${err.message || err}`),
+            'err'
+          )
         })
       return
     }
@@ -2828,7 +3682,7 @@ function bindDelegatedEvents(): void {
       const card = getSelectedCard()
       const promptEl = document.getElementById('mb-ns-prompt') as HTMLTextAreaElement | null
       if (!card || !promptEl) return
-      promptEl.value = buildNewSessionContextPrompt(card)
+      promptEl.value = buildNewSessionContextPrompt(card, locale)
       promptEl.focus()
       return
     }
@@ -2852,10 +3706,19 @@ function bindDelegatedEvents(): void {
       void orca.plugin
         .request('mission.toggleShipped', { missionKey: card.key, shipped: nextShipped })
         .then(() => {
-          showToast(nextShipped ? '已标记上线（有残留工作区时自动归入待清理）' : '已取消上线标记')
+          showToast(
+            nextShipped
+              ? t(locale, 'worker.markedShippedToast')
+              : t(locale, 'worker.unmarkedShippedToast')
+          )
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`操作失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `操作失败：${err.message || err}`, `Action failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2870,10 +3733,15 @@ function bindDelegatedEvents(): void {
         .then(() => {
           state.selectedKey = targetKey.toUpperCase()
           state.noteDraft = null
-          showToast(`已绑定到 ${targetKey.toUpperCase()}`)
+          showToast(t(locale, 'worker.linkedToast', { key: targetKey.toUpperCase() }))
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`绑定失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `绑定失败：${err.message || err}`, `Link failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2889,10 +3757,15 @@ function bindDelegatedEvents(): void {
           launchAgent: false
         })
         .then(() => {
-          showToast('已恢复为开发中并打开工作区')
+          showToast(t(locale, 'worker.resumedToast'))
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`唤醒失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `唤醒失败：${err.message || err}`, `Resume failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2907,7 +3780,10 @@ function bindDelegatedEvents(): void {
       if (!card || !block || !wtSel?.value) return
       const promptText = block.content.trim()
       if (!promptText) {
-        showToast('Prompt 内容为空，请先输入内容', 'err')
+        showToast(
+          pickText(locale, 'Prompt 内容为空，请先输入内容', 'Prompt content is empty'),
+          'err'
+        )
         return
       }
       const agent = agentSel?.value || getDefaultAgent()
@@ -2918,8 +3794,21 @@ function bindDelegatedEvents(): void {
           agent,
           prompt: promptText
         })
-        .then(() => showToast(`已将 ${block.title.trim() || `Prompt #${idx + 1}`} 发送到 ${agent}`))
-        .catch((err: Error) => showToast(`发送失败：${err.message || err}`, 'err'))
+        .then(() =>
+          showToast(
+            pickText(
+              locale,
+              `已将 ${block.title.trim() || `Prompt #${idx + 1}`} 发送到 ${agent}`,
+              `Sent ${block.title.trim() || `Prompt #${idx + 1}`} to ${agent}`
+            )
+          )
+        )
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `发送失败：${err.message || err}`, `Send failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -2931,19 +3820,55 @@ function bindDelegatedEvents(): void {
     ) {
       if (state.deletingMissionKey) return
       state.showConventionsModal = false
-      state.showCampaignModal = false
+      state.conventionsDraft = null
+      state.showNewMissionModal = false
+      state.showHelpModal = false
       state.deleteModalKey = null
       renderModal()
       return
     }
 
+    if (target.closest('#mb-autofill-conv')) {
+      if (!state.snapshot) return
+      const currentRows = readConventionsFromDom()
+      const existingNames = new Set(
+        currentRows
+          .map((c) => c.repoName.trim().toLowerCase())
+          .filter(Boolean)
+      )
+      const gitRepos = state.snapshot.repos.filter((r) => r.kind === 'git')
+      const added: RepoConvention[] = []
+      for (const repo of gitRepos) {
+        const key = repo.name.trim().toLowerCase()
+        if (!key || existingNames.has(key)) continue
+        existingNames.add(key)
+        added.push({
+          repoName: repo.name.trim(),
+          baseBranch: repo.defaultBaseBranch?.trim() || 'main',
+          branchTemplate: repo.branchTemplate?.trim() || '{KEY}'
+        })
+      }
+      if (added.length === 0) {
+        showToast(t(locale, 'modal.conventions.autofillNone'))
+        return
+      }
+      state.conventionsDraft = [...currentRows, ...added]
+      renderModal()
+      showToast(t(locale, 'modal.conventions.autofillAdded', { count: added.length }))
+      return
+    }
+
     if (target.closest('#mb-add-conv-row')) {
       if (!state.snapshot) return
-      state.snapshot.conventions.push({
-        repoName: '',
-        baseBranch: 'main',
-        branchTemplate: '{KEY}'
-      })
+      const currentRows = readConventionsFromDom()
+      state.conventionsDraft = [
+        ...currentRows,
+        {
+          repoName: '',
+          baseBranch: 'main',
+          branchTemplate: '{KEY}'
+        }
+      ]
       renderModal()
       return
     }
@@ -2951,31 +3876,39 @@ function bindDelegatedEvents(): void {
     const delConvEl = target.closest<HTMLElement>('[data-del-conv]')
     if (delConvEl?.dataset.delConv && state.snapshot) {
       const idx = Number(delConvEl.dataset.delConv)
-      state.snapshot.conventions.splice(idx, 1)
+      const currentRows = readConventionsFromDom()
+      if (Number.isInteger(idx) && idx >= 0 && idx < currentRows.length) {
+        currentRows.splice(idx, 1)
+      }
+      state.conventionsDraft = currentRows
       renderModal()
       return
     }
 
     if (target.closest('#mb-save-conv')) {
-      const rows = document.querySelectorAll<HTMLElement>('[data-conv-row]')
-      const conventions: RepoConvention[] = []
-      rows.forEach((row) => {
-        const repoName = (row.querySelector('.mb-conv-repo') as HTMLInputElement)?.value.trim()
-        const baseBranch =
-          (row.querySelector('.mb-conv-base') as HTMLInputElement)?.value.trim() || 'main'
-        const branchTemplate =
-          (row.querySelector('.mb-conv-tpl') as HTMLInputElement)?.value.trim() || '{KEY}'
-        if (repoName) conventions.push({ repoName, baseBranch, branchTemplate })
-      })
+      const currentRows = readConventionsFromDom()
+      const conventions: RepoConvention[] = currentRows
+        .map((r) => ({
+          repoName: r.repoName.trim(),
+          baseBranch: r.baseBranch.trim() || 'main',
+          branchTemplate: r.branchTemplate.trim() || '{KEY}'
+        }))
+        .filter((r) => r.repoName.length > 0)
       void orca.plugin
         .request('conventions.save', { conventions })
         .then(() => {
           state.showConventionsModal = false
+          state.conventionsDraft = null
           renderModal()
-          showToast(`已保存 ${conventions.length} 条仓库规范`)
+          showToast(t(locale, 'modal.conventions.saved'))
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`保存失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `保存失败：${err.message || err}`, `Save failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -3076,6 +4009,7 @@ function bindDelegatedEvents(): void {
   root.addEventListener('submit', (e) => {
     const form = e.target as HTMLFormElement | null
     if (!form) return
+    const locale = getLocale()
 
     if (form.id === 'mb-note-form') {
       e.preventDefault()
@@ -3125,16 +4059,25 @@ function bindDelegatedEvents(): void {
       const submitBtn = form.querySelector<HTMLButtonElement>('button[type="submit"]')
       if (submitBtn) submitBtn.disabled = true
 
+      const repoLabel = opt.dataset.name || opt.value
       showToast(
         launchAgent
-          ? `正在创建 ${opt.dataset.name} / ${branch} 并启动 ${agent}…`
-          : `正在按规范创建 ${opt.dataset.name} / ${branch}…`
+          ? pickText(
+              locale,
+              `正在创建 ${repoLabel} / ${branch} 并启动 ${agent}…`,
+              `Creating ${repoLabel} / ${branch} and starting ${agent}…`
+            )
+          : pickText(
+              locale,
+              `正在按规范创建 ${repoLabel} / ${branch}…`,
+              `Creating ${repoLabel} / ${branch}…`
+            )
       )
       void orca.plugin
         .request('mission.addWorktree', {
           missionKey: card.key,
           repoId: opt.value,
-          repoName: opt.dataset.name || opt.value,
+          repoName: repoLabel,
           baseBranch: baseBranch || 'main',
           branch: branch || card.key,
           name: name || card.key,
@@ -3142,10 +4085,15 @@ function bindDelegatedEvents(): void {
           ...(launchAgent && prompt ? { prompt } : {})
         })
         .then((res) => {
-          showToast(res?.message || '工作区创建成功')
+          showToast(res?.message || pickText(locale, '工作区创建成功', 'Worktree created'))
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`创建失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `创建失败：${err.message || err}`, `Create failed: ${err.message || err}`),
+            'err'
+          )
+        )
         .finally(() => {
           state.creatingWorktree = false
           if (submitBtn && submitBtn.isConnected) {
@@ -3177,10 +4125,22 @@ function bindDelegatedEvents(): void {
           writeHandoffFile
         })
         .then((res) => {
-          showToast(`已挂起并更新 ${res?.updatedCount ?? 0} 个工作区断点`)
+          const count = res?.updatedCount ?? 0
+          showToast(
+            pickText(
+              locale,
+              `已挂起并更新 ${count} 个工作区断点`,
+              `Parked mission and updated ${count} worktree(s)`
+            )
+          )
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`挂起失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `挂起失败：${err.message || err}`, `Park failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
@@ -3201,31 +4161,53 @@ function bindDelegatedEvents(): void {
           extraNote: extra || ''
         })
         .then(() => {
-          showToast('已唤醒工作区并注入断点上下文启动 Agent')
+          showToast(
+            pickText(
+              locale,
+              '已唤醒工作区并注入断点上下文启动 Agent',
+              'Resumed workspace and launched agent with handoff context'
+            )
+          )
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`唤醒失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `唤醒失败：${err.message || err}`, `Resume failed: ${err.message || err}`),
+            'err'
+          )
+        )
       return
     }
 
-    if (form.id === 'mb-campaign-form') {
+    if (form.id === 'mb-new-mission-form') {
       e.preventDefault()
-      const key = (document.getElementById('mb-camp-key') as HTMLInputElement).value.trim()
-      const title = (document.getElementById('mb-camp-title') as HTMLInputElement).value.trim()
-      const column = (document.getElementById('mb-camp-col') as HTMLSelectElement)
+      const key = (document.getElementById('mb-nm-key') as HTMLInputElement).value.trim()
+      const title = (document.getElementById('mb-nm-title') as HTMLInputElement).value.trim()
+      const column = (document.getElementById('mb-nm-col') as HTMLSelectElement)
         .value as MissionColumnId
       if (!key) return
       void orca.plugin
         .request('mission.createCampaign', { key, title, column })
         .then((res) => {
-          state.showCampaignModal = false
+          state.showNewMissionModal = false
           state.selectedKey = res?.key || key.toUpperCase()
           state.noteDraft = null
           renderModal()
-          showToast(`已创建战役 ${state.selectedKey}`)
+          showToast(
+            pickText(
+              locale,
+              `已创建任务 ${state.selectedKey}`,
+              `Created mission ${state.selectedKey}`
+            )
+          )
           return loadSnapshot(false)
         })
-        .catch((err: Error) => showToast(`创建失败：${err.message || err}`, 'err'))
+        .catch((err: Error) =>
+          showToast(
+            pickText(locale, `创建失败：${err.message || err}`, `Create failed: ${err.message || err}`),
+            'err'
+          )
+        )
     }
   })
 }
@@ -3285,17 +4267,25 @@ async function boot(): Promise<void> {
       }
     }
 
-    if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === '/' && !typing && !isAnyModalOpen() && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault()
       document.getElementById('mb-search')?.focus()
       return
     }
 
+    if (e.key === '?' && !typing && !isAnyModalOpen() && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault()
+      openHelpModal()
+      return
+    }
+
     if (e.key === 'Escape') {
       if (state.deletingMissionKey) return
-      if (state.showConventionsModal || state.showCampaignModal || state.deleteModalKey) {
+      if (isAnyModalOpen()) {
         state.showConventionsModal = false
-        state.showCampaignModal = false
+        state.conventionsDraft = null
+        state.showNewMissionModal = false
+        state.showHelpModal = false
         state.deleteModalKey = null
         renderModal()
       } else if (active?.id === 'mb-search' && state.search) {
@@ -3312,15 +4302,7 @@ async function boot(): Promise<void> {
       return
     }
 
-    if (
-      typing ||
-      state.showConventionsModal ||
-      state.showCampaignModal ||
-      state.deleteModalKey ||
-      e.metaKey ||
-      e.ctrlKey ||
-      e.altKey
-    ) {
+    if (typing || isAnyModalOpen() || e.metaKey || e.ctrlKey || e.altKey) {
       return
     }
 
@@ -3343,7 +4325,7 @@ async function boot(): Promise<void> {
 
   renderTopbar()
   renderBoard()
-  // Reuse worker's primed snapshot for instant initial render; user presses 刷新 for forced full scan
+  // Reuse worker's primed snapshot for instant initial render; user clicks Refresh for forced full scan
   await loadSnapshot(false)
 }
 

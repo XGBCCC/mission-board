@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process'
 import * as fs from 'node:fs/promises'
+import * as os from 'node:os'
 import * as path from 'node:path'
 import { promisify } from 'node:util'
 import type { Disposable, JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -11,6 +12,7 @@ import {
   isMainAgentSession,
   isTestingIssueStatus
 } from './aggregator.ts'
+import { pickText, resolveLocale, t, type UiLocale } from './i18n.ts'
 import {
   buildCliEnv,
   clearJiraCache,
@@ -369,42 +371,43 @@ export async function inspectWorktreeGitState(
 
 export function evaluateWorktreeCleanupGuard(
   wt: Pick<MissionWorktree, 'isMainWorktree' | 'path'> | null | undefined,
-  freshGit: WorktreeGitState | null
+  freshGit: WorktreeGitState | null,
+  locale: UiLocale = 'en'
 ): { allowed: true } | { allowed: false; reason: string; message: string } {
   // Strictly fail-closed: any missing metadata or failed git check blocks deletion
   if (!wt || !wt.path) {
     return {
       allowed: false,
       reason: 'not_found',
-      message: '已拦截清理：未找到目标工作区路径，无法核验 Git 状态'
+      message: t(locale, 'guard.notFound')
     }
   }
   if (wt.isMainWorktree) {
     return {
       allowed: false,
       reason: 'main_worktree',
-      message: '已拦截清理：主分支工作区禁止清理'
+      message: t(locale, 'guard.mainWorktree')
     }
   }
   if (!freshGit || !freshGit.checked) {
     return {
       allowed: false,
       reason: 'git_check_failed',
-      message: '已拦截清理：Git 状态核验失败或超时，为防止丢失改动已中止清理'
+      message: t(locale, 'guard.gitCheckFailed')
     }
   }
   if (freshGit.dirtyCount > 0) {
     return {
       allowed: false,
       reason: 'dirty',
-      message: `已拦截清理：仍有 ${freshGit.dirtyCount} 项未提交改动（已展开文件列表，可点击查看 Diff）`
+      message: t(locale, 'guard.dirty', { count: freshGit.dirtyCount })
     }
   }
   if (freshGit.unpushedCount > 0) {
     return {
       allowed: false,
       reason: 'unpushed',
-      message: `已拦截清理：仍有 ${freshGit.unpushedCount} 个未推送提交`
+      message: t(locale, 'guard.unpushed', { count: freshGit.unpushedCount })
     }
   }
   if (!freshGit.mergedToMainRef) {
@@ -417,8 +420,8 @@ export function evaluateWorktreeCleanupGuard(
         allowed: false,
         reason: freshGit.mergedToDevelop ? 'develop_only' : 'unmerged',
         message: freshGit.mergedToDevelop
-          ? '已拦截清理：当前仅合入 develop，尚未合入主分支（master/main）'
-          : '已拦截清理：当前分支尚未合入主分支（master/main）'
+          ? t(locale, 'guard.developOnly')
+          : t(locale, 'guard.unmerged')
       }
     }
   }
@@ -582,6 +585,7 @@ async function collectSnapshot(
   const forceJira = Boolean(options?.forceJira)
   const warnings: string[] = []
   const settings = await orca.settings.get()
+  const locale = resolveLocale(settings.language)
 
   const jiraEnabled = settings.jiraEnabled !== false
   const jiraJql =
@@ -646,9 +650,10 @@ async function collectSnapshot(
       enabled: jiraEnabled,
       jql: jiraJql,
       force: forceJira,
+      locale,
       onError: logCliErr
     }),
-    scanMissionNotes(notesDir)
+    scanMissionNotes(notesDir, locale)
   ])
 
   const defaultAgent =
@@ -661,8 +666,10 @@ async function collectSnapshot(
       : installedAgentsRes.availableAgents
 
   // Map host workspace path -> host workspaceListId & unread/status
+  const hostWorkspaces = hostWorkspacesRes?.workspaces ?? []
+  const hasFolderWorkspace = hostWorkspaces.some((ws) => isLocalFolderWorkspace(ws))
   const hostWsByPath = new Map<string, { id: string; status?: string; unread?: boolean }>()
-  for (const ws of hostWorkspacesRes?.workspaces ?? []) {
+  for (const ws of hostWorkspaces) {
     hostWsByPath.set(ws.path, {
       id: ws.id,
       status: ws.status?.state,
@@ -761,7 +768,7 @@ async function collectSnapshot(
       })
     }
   } else if (hostWorkspacesRes?.workspaces) {
-    warnings.push('orca CLI 暂不可用，已降级为 Host API 基础视图（缺少 Jira 引用与工作区备注）')
+    warnings.push(t(locale, 'worker.cliFallbackWarning'))
     for (const ws of hostWorkspacesRes.workspaces) {
       if (ws.kind !== 'worktree') continue
       const branch = (ws.branch || '').replace(/^refs\/heads\//, '')
@@ -822,7 +829,7 @@ async function collectSnapshot(
     const id = String(a.orcaSessionId || a.paneKey || `${a.worktreeId}:${a.title}`)
     seenSessions.add(id)
     if (a.paneKey) seenAgentPaneKeys.add(String(a.paneKey))
-    const title = a.title || `${a.agent} 会话`
+    const title = a.title || t(locale, 'worker.sessionTitleFallback', { agent: a.agent })
     const termMatch = a.paneKey ? termByPaneKey.get(String(a.paneKey)) : undefined
     agents.push({
       sessionId: id,
@@ -844,26 +851,26 @@ async function collectSnapshot(
   }
 
   // Fallback for live agent terminals that have not yet reported their first turn to `orca agent list`
-  for (const t of cliTerminalsRes?.terminals ?? []) {
-    if (!t.agentIdentity || t.verdict === 'exited' || !t.worktreeId) continue
-    const paneKey = t.tabId && t.leafId ? `${t.tabId}:${t.leafId}` : ''
+  for (const term of cliTerminalsRes?.terminals ?? []) {
+    if (!term.agentIdentity || term.verdict === 'exited' || !term.worktreeId) continue
+    const paneKey = term.tabId && term.leafId ? `${term.tabId}:${term.leafId}` : ''
     if (paneKey && seenAgentPaneKeys.has(paneKey)) continue
-    const wt = wtByAnyId.get(t.worktreeId)
-    const id = `term:${String(t.handle || t.ptyId || paneKey || t.worktreeId)}`
+    const wt = wtByAnyId.get(term.worktreeId)
+    const id = `term:${String(term.handle || term.ptyId || paneKey || term.worktreeId)}`
     if (seenSessions.has(id)) continue
     seenSessions.add(id)
     if (paneKey) seenAgentPaneKeys.add(paneKey)
-    const agentKind = String(t.agentIdentity)
-    const rawTitle = typeof t.title === 'string' ? t.title.trim() : ''
+    const agentKind = String(term.agentIdentity)
+    const rawTitle = typeof term.title === 'string' ? term.title.trim() : ''
     const title =
       rawTitle &&
       rawTitle.toLowerCase() !== agentKind.toLowerCase() &&
       rawTitle.toLowerCase() !== 'agy'
         ? rawTitle
-        : `${agentKind} 终端会话`
+        : t(locale, 'worker.terminalSessionFallback', { agent: agentKind })
     const preview =
-      typeof t.preview === 'string'
-        ? t.preview
+      typeof term.preview === 'string'
+        ? term.preview
             .split('\n')
             .map((l: string) => l.trim())
             .filter(Boolean)
@@ -882,14 +889,14 @@ async function collectSnapshot(
       kind: 'terminal',
       agent: agentKind,
       state,
-      worktreeId: wt?.id ?? String(t.worktreeId),
-      repoName: wt?.repoName ?? (path.basename(String(t.worktreePath || '')) || ''),
+      worktreeId: wt?.id ?? String(term.worktreeId),
+      repoName: wt?.repoName ?? (path.basename(String(term.worktreePath || '')) || ''),
       title,
       lastMessage: preview,
-      updatedAt: Number(t.lastOutputAt) || now,
+      updatedAt: Number(term.lastOutputAt) || now,
       isMainSession: isMainAgentSession(title),
-      ...(t.ptyId ? { terminalId: String(t.ptyId) } : {}),
-      ...(t.handle ? { terminalHandle: String(t.handle) } : {})
+      ...(term.ptyId ? { terminalId: String(term.ptyId) } : {}),
+      ...(term.handle ? { terminalHandle: String(term.handle) } : {})
     })
   }
 
@@ -915,7 +922,7 @@ async function collectSnapshot(
     const wt = (s.workspaceId ? wtByAnyId.get(s.workspaceId) : undefined) ?? fallbackWt
     if (!wt) return
     seenSessions.add(s.sessionId)
-    const title = s.title || `${s.agent} 历史会话`
+    const title = s.title || t(locale, 'worker.historySessionFallback', { agent: s.agent })
     agents.push({
       sessionId: s.sessionId,
       kind: 'history',
@@ -924,7 +931,7 @@ async function collectSnapshot(
       worktreeId: wt.id,
       repoName: wt.repoName,
       title,
-      lastMessage: `${s.messageCount} 条消息`,
+      lastMessage: t(locale, 'worker.messageCount', { count: s.messageCount }),
       updatedAt: s.updatedAt || s.createdAt || 0,
       isMainSession: isMainAgentSession(title)
     })
@@ -965,6 +972,7 @@ async function collectSnapshot(
     metas,
     conventions,
     showMainWorktrees,
+    locale,
     defaultAgent,
     availableAgents,
     diagnostics: {
@@ -975,11 +983,39 @@ async function collectSnapshot(
       jiraIssueCount: jiraIssues.length,
       localNoteCount: notesRes.notes.length,
       notesDir,
+      hasFolderWorkspace,
       warnings
     }
   })
 
   return stripUndefined(snapshot)
+}
+
+function isLocalFolderWorkspace(w: { kind?: string; hostId?: string | null }): boolean {
+  return w.kind === 'folder' && (w.hostId === 'local' || w.hostId === null)
+}
+
+function pickBoardFolderWorkspace<
+  T extends {
+    id: string
+    path: string
+    kind?: string
+    hostId?: string | null
+    name?: string | null
+    project?: string | null
+  }
+>(workspaces: readonly T[], preferredName: string, preferredPath?: string): T | undefined {
+  const localFolders = workspaces.filter((w) => isLocalFolderWorkspace(w))
+  if (preferredPath) {
+    const resolvedPreferred = path.resolve(preferredPath)
+    const byPath = localFolders.find((w) => w.path && path.resolve(w.path) === resolvedPreferred)
+    if (byPath) return byPath
+  }
+  if (preferredName) {
+    const byName = localFolders.find((w) => w.name === preferredName || w.project === preferredName)
+    if (byName) return byName
+  }
+  return localFolders[0]
 }
 
 async function resolveHostWorkspaceId(
@@ -1002,8 +1038,9 @@ async function resolveHostWorkspaceId(
 
 async function openFullBoardView(
   orca: OrcaWorkerApi
-): Promise<{ opened: boolean; message?: string }> {
+): Promise<{ opened: boolean; message?: string; bootstrapped?: boolean }> {
   const settings = await orca.settings.get()
+  const locale = resolveLocale(settings.language)
   const preferredName =
     typeof settings.boardWorkspaceName === 'string' ? settings.boardWorkspaceName.trim() : ''
 
@@ -1011,25 +1048,48 @@ async function openFullBoardView(
   const workspaces = wsRes.workspaces ?? []
 
   // Prefer a local folder workspace so we never pollute any git repository
-  const target =
-    (preferredName
-      ? workspaces.find(
-          (w) =>
-            w.kind === 'folder' &&
-            (w.hostId === 'local' || w.hostId === null) &&
-            (w.name === preferredName || w.project === preferredName)
-        )
-      : undefined) ??
-    workspaces.find((w) => w.kind === 'folder' && (w.hostId === 'local' || w.hostId === null))
+  let target = pickBoardFolderWorkspace(workspaces, preferredName)
+  let bootstrapped = false
 
   if (!target) {
-    await orca.host.call('notifications.show', {
-      title: 'Mission Board',
-      body: '未找到本地 Folder 工作区，请先在 Orca 中添加一个本地文件夹工作区用于承载全宽看板，或在右侧面板中使用紧凑视图。'
-    })
-    return {
-      opened: false,
-      message: '未找到本地 Folder 工作区（请在 Orca 添加一个本地文件夹工作区承载全宽看板 Tab）'
+    // Zero-friction auto-setup: ensure ~/.mission-board exists and register it as an Orca folder workspace
+    const defaultBoardDir = path.join(os.homedir(), '.mission-board')
+    let bootstrapError = ''
+    try {
+      await fs.mkdir(defaultBoardDir, { recursive: true })
+      const addRes = await runOrcaJson(
+        ['repo', 'add', '--path', defaultBoardDir, '--kind', 'folder'],
+        15_000,
+        (msg) => {
+          bootstrapError = msg
+          orca.log(`[cli] ${msg}`)
+        }
+      )
+      if (addRes !== null) {
+        const refreshed = await orca.host.call('workspace.list', {}).catch(() => null)
+        target = pickBoardFolderWorkspace(refreshed?.workspaces ?? [], preferredName, defaultBoardDir)
+        if (target) {
+          bootstrapped = true
+        }
+      }
+    } catch (err) {
+      bootstrapError = err instanceof Error ? err.message : String(err)
+    }
+
+    if (!target) {
+      const msg = bootstrapError
+        ? t(locale, 'worker.folderBootstrapFailed', { error: bootstrapError })
+        : t(locale, 'worker.noFolderWorkspace')
+      await orca.host
+        .call('notifications.show', {
+          title: t(locale, 'app.title'),
+          body: msg
+        })
+        .catch(() => {})
+      return {
+        opened: false,
+        message: msg
+      }
     }
   }
 
@@ -1054,7 +1114,7 @@ async function openFullBoardView(
 
   await orca.host.call('workspace.open', { workspaceId: target.id })
   await orca.host.call('editor.open', { workspaceId: target.id, path: BOARD_FILE_NAME })
-  return { opened: true }
+  return { opened: true, ...(bootstrapped ? { bootstrapped: true } : {}) }
 }
 
 let activeRefreshTimer: ReturnType<typeof setTimeout> | null = null
@@ -1089,14 +1149,21 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (d) activeDisposables.push(d)
   }
 
+  async function getCurrentLocale(): Promise<UiLocale> {
+    const settings = await orca.settings.get()
+    return resolveLocale(settings.language)
+  }
+
   function buildFingerprint(snap: BoardSnapshot): string {
     return JSON.stringify({
+      locale: snap.locale,
       stats: snap.stats,
       defaultAgent: snap.defaultAgent,
       availableAgents: snap.availableAgents,
       jiraConnected: snap.diagnostics.jiraConnected,
       jiraIssueCount: snap.diagnostics.jiraIssueCount,
       localNoteCount: snap.diagnostics.localNoteCount,
+      hasFolderWorkspace: snap.diagnostics.hasFolderWorkspace,
       keys: snap.missions.map((m) => [
         m.key,
         m.column,
@@ -1131,20 +1198,38 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   function updateStatusBar(snap: BoardSnapshot): void {
+    const locale = snap.locale
     const parts: string[] = []
     if (snap.stats.waitingAgents > 0) {
-      parts.push(`待回复 ${snap.stats.waitingAgents}`)
+      parts.push(t(locale, 'statusBar.waitingReply', { count: snap.stats.waitingAgents }))
     }
     if (snap.stats.openAgents > 0) {
       parts.push(
         snap.stats.activeAgents > 0
-          ? `会话 ${snap.stats.openAgents} (跑 ${snap.stats.activeAgents})`
-          : `会话 ${snap.stats.openAgents}`
+          ? t(locale, 'statusBar.sessionsRunning', {
+              open: snap.stats.openAgents,
+              active: snap.stats.activeAgents
+            })
+          : t(locale, 'statusBar.sessions', { open: snap.stats.openAgents })
       )
     }
-    if (snap.stats.waiting > 0) parts.push(`等待中 ${snap.stats.waiting}`)
-    if (snap.stats.cleanup > 0) parts.push(`待清 ${snap.stats.cleanup}`)
-    const statusText = parts.length > 0 ? `Board · ${parts.join(' · ')}` : 'Mission Board'
+    if (snap.stats.waiting > 0) {
+      parts.push(t(locale, 'statusBar.waiting', { count: snap.stats.waiting }))
+    }
+    if (snap.stats.cleanup > 0) {
+      parts.push(t(locale, 'statusBar.cleanup', { count: snap.stats.cleanup }))
+    }
+    const statusText = parts.length > 0 ? `Board · ${parts.join(' · ')}` : t(locale, 'app.title')
+    const tooltip =
+      snap.stats.totalMissions > 0
+        ? t(locale, 'statusBar.tooltip', {
+            total: snap.stats.totalMissions,
+            waitingAgents: snap.stats.waitingAgents,
+            doing: snap.stats.doing,
+            waiting: snap.stats.waiting,
+            cleanup: snap.stats.cleanup
+          })
+        : t(locale, 'statusBar.idleTooltip')
 
     void orca.host
       .call('statusBar.update', {
@@ -1156,7 +1241,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             : snap.stats.cleanup > 0
               ? 'accent'
               : 'neutral',
-        tooltip: `任务总数 ${snap.stats.totalMissions} · 待回复 ${snap.stats.waitingAgents} · 进行中 ${snap.stats.doing} · 等待中 ${snap.stats.waiting} · 待清理 ${snap.stats.cleanup} (Mod+Shift+B 打开全宽看板)`
+        tooltip
       })
       .catch(() => {})
   }
@@ -1228,6 +1313,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(orca.events.on('agent.status.changed', () => scheduleRefresh(800)))
   track(
     orca.settings.onDidChange?.(() => {
+      cachedSnapshot = null
       clearNotesCache()
       clearJiraCache()
       clearInstalledAgentsCache()
@@ -1253,15 +1339,26 @@ export default function activate(orca: OrcaWorkerApi): void {
   // Register palette & status bar commands
   track(
     orca.commands.register('missionBoard.open', async () => {
+      const locale = await getCurrentLocale()
       const res = await openFullBoardView(orca)
-      return res.opened ? 'Mission Board opened' : res.message || 'Could not open Mission Board'
+      if (res.bootstrapped) {
+        cachedSnapshot = null
+        scheduleRefresh(300)
+      }
+      return res.opened
+        ? pickText(locale, '已打开 Mission Board', 'Mission Board opened')
+        : res.message || pickText(locale, '无法打开 Mission Board', 'Could not open Mission Board')
     })
   )
 
   track(
     orca.commands.register('missionBoard.refresh', async () => {
       const snap = await refreshSnapshot('force', 'always')
-      return `Refreshed ${snap.stats.totalMissions} missions (${snap.stats.totalWorktrees} worktrees)`
+      return pickText(
+        snap.locale,
+        `已刷新 ${snap.stats.totalMissions} 个任务（${snap.stats.totalWorktrees} 个工作区）`,
+        `Refreshed ${snap.stats.totalMissions} missions (${snap.stats.totalWorktrees} worktrees)`
+      )
     })
   )
 
@@ -1299,13 +1396,17 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       const res = await openFullBoardView(orca)
+      if (res.bootstrapped) {
+        cachedSnapshot = null
+        scheduleRefresh(300)
+      }
       if (res.opened && focusKey) {
         orca.panels.post('board.focusMission', {
           key: focusKey,
           ...(openNewSession ? { openNewSession: true } : {})
         })
       }
-      return res
+      return { opened: res.opened, ...(res.message ? { message: res.message } : {}) }
     })
   )
 
@@ -1347,6 +1448,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('worktree.openChanges', async ({ worktreeId, filePath }) => {
       const snap = cachedSnapshot ?? (await refreshSnapshot('cached', 'none'))
+      const locale = snap.locale
       const wt = snap.missions
         .flatMap((m) => m.worktrees)
         .find((w) => w.id === worktreeId || w.workspaceListId === worktreeId)
@@ -1366,13 +1468,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           '--focus'
         ])
         if (diffRes !== null) {
-          return { ok: true, message: `已打开 ${filePath} 的 Diff` }
+          return { ok: true, message: t(locale, 'worker.openedFileDiff', { filePath }) }
         }
         if (targetWsId) {
           await orca.host
             .call('editor.open', { workspaceId: targetWsId, path: filePath })
             .catch(() => {})
-          return { ok: true, message: `已打开文件 ${filePath}` }
+          return { ok: true, message: t(locale, 'worker.openedFile', { filePath }) }
         }
       }
 
@@ -1387,14 +1489,14 @@ export default function activate(orca: OrcaWorkerApi): void {
           '--focus'
         ])
         if (openedChanged !== null) {
-          return { ok: true, message: `已在 ${wt.repoName} 打开未提交文件 Diff` }
+          return { ok: true, message: t(locale, 'worker.openedDirtyDiff', { repo: wt.repoName }) }
         }
       }
 
       await orca.host
         .call('commands.run', { action: 'sidebar.sourceControl.toggle' })
         .catch(() => {})
-      return { ok: true, message: '已切换到工作区源码管理视图' }
+      return { ok: true, message: t(locale, 'worker.switchedToScm') }
     })
   )
 
@@ -1531,14 +1633,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         await saveMetas(orca, metas)
         worktreeExtraCache.clear()
-        await refreshSnapshot('event', 'always')
+        const refreshed = await refreshSnapshot('event', 'always')
         return {
           ok: true,
           worktreeId: created.workspaceId,
           branch: input.branch,
           message: input.launchAgent
-            ? '已通过 Host API 创建工作区并打开会话'
-            : '已通过 Host API 创建工作区并切换过去'
+            ? t(refreshed.locale, 'worker.createdViaHostWithSession')
+            : t(refreshed.locale, 'worker.createdViaHost')
         }
       }
 
@@ -1603,14 +1705,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       worktreeExtraCache.clear()
-      await refreshSnapshot('event', 'always')
+      const refreshed = await refreshSnapshot('event', 'always')
       return {
         ok: true,
         ...(createdId ? { worktreeId: createdId } : {}),
         branch: input.branch,
         message: input.launchAgent
-          ? `已按规范在 ${input.repoName} 创建分支 ${input.branch} 并打开会话`
-          : `已按规范在 ${input.repoName} 创建分支 ${input.branch} 并切换过去`
+          ? t(refreshed.locale, 'worker.createdWithSession', {
+              repo: input.repoName,
+              branch: input.branch
+            })
+          : t(refreshed.locale, 'worker.createdAndSwitched', {
+              repo: input.repoName,
+              branch: input.branch
+            })
       }
     })
   )
@@ -1618,6 +1726,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('mission.park', async (input) => {
       const snap = cachedSnapshot ?? (await refreshSnapshot('cached', 'none'))
+      const locale = snap.locale
       const card = snap.missions.find((m) => m.key === input.missionKey)
       const metas = await loadMetas(orca)
       const prev = metas[input.missionKey] ?? { key: input.missionKey, updatedAt: Date.now() }
@@ -1640,9 +1749,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       await saveMetas(orca, metas)
 
       const commentText = [
-        input.blockedBy ? `等: ${input.blockedBy}` : '已挂起',
+        input.blockedBy
+          ? t(locale, 'handoff.comment.blocked', { reason: input.blockedBy })
+          : t(locale, 'handoff.comment.parked'),
         input.summary ? input.summary : '',
-        input.nextStep ? `下一步: ${input.nextStep}` : ''
+        input.nextStep ? t(locale, 'handoff.comment.nextStep', { step: input.nextStep }) : ''
       ]
         .filter(Boolean)
         .join(' | ')
@@ -1662,14 +1773,17 @@ export default function activate(orca: OrcaWorkerApi): void {
             commentText
           ])
           if (input.writeHandoffFile && wt.path && !wt.isMainWorktree) {
+            const noneLabel = t(locale, 'handoff.file.none')
             const md = [
               `# HANDOFF - ${input.missionKey}`,
               '',
-              `- 更新时间: ${new Date(now).toISOString()}`,
-              `- 阻塞/等待: ${input.blockedBy || '无'}`,
-              `- 当前进度: ${input.summary || '无'}`,
-              `- Mock/临时逻辑: ${input.mocked || '无'}`,
-              `- 唤醒下一步: ${input.nextStep || '核对最新接口契约与分支现状后继续开发'}`,
+              t(locale, 'handoff.file.updatedAt', { value: new Date(now).toISOString() }),
+              t(locale, 'handoff.file.blockedBy', { value: input.blockedBy || noneLabel }),
+              t(locale, 'handoff.file.summary', { value: input.summary || noneLabel }),
+              t(locale, 'handoff.file.mocked', { value: input.mocked || noneLabel }),
+              t(locale, 'handoff.file.nextStep', {
+                value: input.nextStep || t(locale, 'handoff.file.defaultNextStep')
+              }),
               ''
             ].join('\n')
             await fs.writeFile(path.join(wt.path, 'HANDOFF.md'), md, 'utf8').catch(() => {})
@@ -1731,7 +1845,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.host.call('workspace.open', { workspaceId: wsId })
         if (input.launchAgent) {
           const agent = await resolveEffectiveDefaultAgent(orca, input.agent)
-          const prompt = buildResumePrompt(card, input.extraNote)
+          const prompt = buildResumePrompt(card, input.extraNote, snap.locale)
           const launched = await orca.host.call('agent.launch', {
             workspaceId: wsId,
             agent,
@@ -1813,7 +1927,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           ok: false,
           workspaceId: '',
           agent: '',
-          message: '未找到目标工作区，请先为该任务创建工作区'
+          message: t(snap.locale, 'worker.worktreeNotFound')
         }
       }
       const agent = await resolveEffectiveDefaultAgent(orca, input.agent)
@@ -1842,8 +1956,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('mission.saveNote', async (input) => {
       const settings = await orca.settings.get()
+      const locale = resolveLocale(settings.language)
       const notesDir = resolveNotesDir(typeof settings.notesDir === 'string' ? settings.notesDir : '')
-      const res = await saveMissionNote(notesDir, input)
+      const res = await saveMissionNote(notesDir, input, locale)
       if (res.ok) {
         await refreshSnapshot('event', 'always')
       }
@@ -1854,20 +1969,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   track(
     orca.panels.handle('mission.openNoteFile', async (input) => {
       const settings = await orca.settings.get()
+      const locale = resolveLocale(settings.language)
       const notesDir = resolveNotesDir(typeof settings.notesDir === 'string' ? settings.notesDir : '')
       const card = cachedSnapshot?.missions.find((m) => m.key === input.missionKey.trim())
       const ensured = await ensureMissionNoteFile(
         notesDir,
         input.missionKey,
         Boolean(input.createIfMissing),
-        card?.title
+        card?.title,
+        locale
       )
       if (!ensured.ok || !ensured.filePath) {
         return stripUndefined({
           ok: false,
           ...(ensured.filePath ? { filePath: ensured.filePath } : {}),
           method: 'none' as const,
-          message: ensured.message || '无法打开笔记文件'
+          message: ensured.message || t(locale, 'worker.openNoteFailed')
         })
       }
 
@@ -1903,7 +2020,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         ok: false,
         filePath,
         method: 'none' as const,
-        message: opened.message || '无法通过系统默认应用打开笔记文件'
+        message: opened.message || t(locale, 'worker.openNoteSystemFailed')
       })
     })
   )
@@ -1981,8 +2098,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
 
       // Hard fail-closed guard: NEVER invoke `orca worktree rm` unless fresh git check passes
+      const locale = snap.locale
       const freshGit = wt?.path ? await inspectWorktreeGitState(wt.path, 8000) : null
-      const guard = evaluateWorktreeCleanupGuard(wt, freshGit)
+      const guard = evaluateWorktreeCleanupGuard(wt, freshGit, locale)
       if (!guard.allowed) {
         if (wt?.path) worktreeExtraCache.delete(wt.path)
         const detail = wt ? await inspectWorktreeGitDetail(wt).catch(() => undefined) : undefined
@@ -2003,18 +2121,20 @@ export default function activate(orca: OrcaWorkerApi): void {
         return {
           ok: false,
           reason: 'cli_refused',
-          message: '移除未成功（可能存在未提交改动或活跃终端，请点击查看改动或打开该工作区核对）',
+          message: t(locale, 'cleanup.removeFailed'),
           ...(detail ? { detail } : {})
         }
       }
       if (wt?.path) worktreeExtraCache.delete(wt.path)
       await refreshSnapshot('event', 'always')
-      return { ok: true, message: '已确认合入主分支且工作区干净，工作区已安全移除' }
+      return { ok: true, message: t(locale, 'cleanup.removedOk') }
     })
   )
 
   track(
     orca.panels.handle('mission.deleteLocal', async ({ missionKey, forceWorktrees }) => {
+      const settings = await orca.settings.get()
+      const locale = resolveLocale(settings.language)
       const normalizedKey = missionKey.trim()
       if (!normalizedKey) {
         return {
@@ -2023,7 +2143,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           removedWorktreeIds: [],
           failedWorktrees: [],
           skippedMainWorktrees: 0,
-          message: '缺少任务 Key，无法删除'
+          message: t(locale, 'worker.missingKeyForDelete')
         }
       }
 
@@ -2043,7 +2163,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
       for (const wt of featureWts) {
         const freshGit = wt.path ? await inspectWorktreeGitState(wt.path, 8000) : null
-        const guard = evaluateWorktreeCleanupGuard(wt, freshGit)
+        const guard = evaluateWorktreeCleanupGuard(wt, freshGit, locale)
 
         if (!guard.allowed && !forceWorktrees) {
           failedWorktrees.push({
@@ -2074,25 +2194,26 @@ export default function activate(orca: OrcaWorkerApi): void {
           failedWorktrees.push({
             id: wt.id,
             repoName: wt.repoName,
-            message: cliErr || '移除工作区失败'
+            message: cliErr || t(locale, 'worker.removeWorktreeFailed')
           })
         }
       }
 
       if (failedWorktrees.length > 0) {
         await refreshSnapshot('event', 'always')
-        const failDetail = failedWorktrees.map((f) => `${f.repoName}: ${f.message}`).join('；')
+        const failDetail = failedWorktrees
+          .map((f) => `${f.repoName}: ${f.message}`)
+          .join(pickText(locale, '；', '; '))
         return {
           ok: false,
           deletedNote: false,
           removedWorktreeIds,
           failedWorktrees,
           skippedMainWorktrees,
-          message: `未能删除全部工作区，已中止删除本地笔记（${failDetail}）`
+          message: t(locale, 'worker.partialDeleteAborted', { detail: failDetail })
         }
       }
 
-      const settings = await orca.settings.get()
       const notesDir = resolveNotesDir(typeof settings.notesDir === 'string' ? settings.notesDir : '')
       const noteResult = await deleteMissionNote(notesDir, normalizedKey)
 
@@ -2118,14 +2239,23 @@ export default function activate(orca: OrcaWorkerApi): void {
       await refreshSnapshot('event', 'always')
 
       const parts: string[] = []
-      if (noteResult.deleted) parts.push('本地笔记')
-      if (removedWorktreeIds.length > 0) parts.push(`${removedWorktreeIds.length} 个工作区`)
-      if (parts.length === 0) parts.push('本地记录')
+      if (noteResult.deleted) parts.push(t(locale, 'worker.deletedPartNote'))
+      if (removedWorktreeIds.length > 0) {
+        parts.push(t(locale, 'worker.deletedPartWorktrees', { count: removedWorktreeIds.length }))
+      }
+      if (parts.length === 0) parts.push(t(locale, 'worker.deletedPartRecord'))
 
       const isJira = Boolean(extractJiraKey(normalizedKey))
-      const jiraHint = isJira
-        ? '（仅删除本地笔记与工作区，不会修改远端 Jira）'
-        : '（仅删除本地）'
+      const suffixParts: string[] = [
+        isJira
+          ? t(locale, 'worker.deletedJiraSuffix')
+          : pickText(locale, '（仅删除本地）', ' (local only)')
+      ]
+      if (skippedMainWorktrees > 0) {
+        suffixParts.push(
+          t(locale, 'worker.deletedSkippedMainSuffix', { count: skippedMainWorktrees })
+        )
+      }
 
       return {
         ok: true,
@@ -2133,7 +2263,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         removedWorktreeIds,
         failedWorktrees,
         skippedMainWorktrees,
-        message: `已删除${parts.join('与')}${jiraHint}`
+        message: t(locale, 'worker.deletedLocalSummary', {
+          parts: parts.join(pickText(locale, '与', ' and ')),
+          suffix: suffixParts.join('')
+        })
       }
     })
   )

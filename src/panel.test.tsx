@@ -4,6 +4,7 @@ import type { BoardSnapshot } from './protocol'
 
 const MOCK_SNAPSHOT: BoardSnapshot = {
   generatedAt: 1797400000000,
+  locale: 'zh',
   defaultAgent: 'claude',
   availableAgents: ['claude', 'codex', 'antigravity'],
   missions: [
@@ -113,6 +114,7 @@ const MOCK_SNAPSHOT: BoardSnapshot = {
     jiraIssueCount: 1,
     localNoteCount: 1,
     notesDir: '/home/dev/.mission-board/notes',
+    hasFolderWorkspace: true,
     warnings: []
   }
 }
@@ -524,6 +526,164 @@ test('launches new session directly for single-repo cards and opens board drawer
   await view.type({ label: '搜索任务' }, 'DEMO-101', { replace: true })
   await view.press({ text: '新会话' })
   assert.deepEqual(openBoardCalls[0], { focusKey: 'DEMO-101', openNewSession: true })
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('renders English UI cleanly across current-mission tabs with zero Chinese text', async () => {
+  let sentPrompt: { missionKey: string; worktreeId: string; agent?: string; prompt: string } | null =
+    null
+  let fullOpenedKey: string | undefined
+
+  const enSnapshot: BoardSnapshot = {
+    ...MOCK_SNAPSHOT,
+    locale: 'en',
+    missions: [
+      {
+        ...MOCK_SNAPSHOT.missions[0],
+        agents: [
+          {
+            sessionId: 'sess-en-1',
+            kind: 'terminal',
+            agent: 'claude',
+            state: 'working',
+            worktreeId: 'r1::/wt/web-app',
+            repoName: 'web-app',
+            title: 'Refactor checkout validation',
+            lastMessage: 'Updated **checkout** schema (`web-app`)',
+            updatedAt: 1797400000000,
+            isMainSession: true,
+            terminalId: 'pty-1',
+            terminalHandle: 'term-1'
+          }
+        ],
+        activeAgentCount: 1,
+        openAgentCount: 1,
+        mainSessionCount: 1
+      }
+    ]
+  }
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-1',
+        branch: 'feat/DEMO-101',
+        displayName: 'DEMO-101',
+        terminals: []
+      }
+    },
+    requests: {
+      'board.getSnapshot': () => enSnapshot,
+      'board.openFullView': (input?: { focusKey?: string }) => {
+        fullOpenedKey = input?.focusKey
+        return { opened: true }
+      },
+      'mission.sendPrompt': (input: {
+        missionKey: string
+        worktreeId: string
+        agent?: string
+        prompt: string
+      }) => {
+        sentPrompt = input
+        return { ok: true, terminalId: 'pty-1' }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'Locate on Board' }))
+  assert.ok(view.find({ text: 'Resume' }))
+  assert.ok(view.find({ text: 'Mark Shipped' }))
+  assert.ok(view.find({ text: 'Switch Here' }))
+  assert.equal(view.find({ text: /[\u4e00-\u9fff]/ }), null)
+
+  await view.select({ label: 'Current mission details' }, 'sessions')
+  assert.ok(view.find({ text: 'New Session in web-app' }))
+  assert.ok(view.find({ text: 'Focus Terminal' }))
+  assert.equal(view.find({ text: /[\u4e00-\u9fff]/ }), null)
+
+  await view.select({ label: 'Current mission details' }, 'notes')
+  assert.ok(view.find({ text: 'Edit Notes on Full Board' }))
+  assert.ok(view.find({ text: 'Open .md' }))
+  assert.equal(view.find({ text: /[\u4e00-\u9fff]/ }), null)
+
+  await view.press({ text: 'Send to Current Workspace Agent' })
+  assert.deepEqual(sentPrompt, {
+    missionKey: 'DEMO-101',
+    worktreeId: 'ws-1',
+    agent: 'claude',
+    prompt: 'Verify checkout error codes and remove temporary mock fixtures.\nRun full unit test suite.'
+  })
+
+  await view.press({ text: 'Edit Notes on Full Board' })
+  assert.equal(fullOpenedKey, 'DEMO-101')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('exposes direct Open Full Mission Board action when workspace has no linked mission and supports English all-missions search', async () => {
+  let openedBoard = false
+  let reopenedArgs: { missionKey: string; column: string } | null = null
+
+  const enSnapshot: BoardSnapshot = {
+    ...MOCK_SNAPSHOT,
+    locale: 'en',
+    closedIssues: [
+      {
+        key: 'DEMO-309',
+        summary: 'Legacy payment retry cleanup',
+        status: 'Done',
+        statusCategoryKey: 'done',
+        priority: 'Low',
+        jiraUrl: 'https://jira.example.com/browse/DEMO-309',
+        docUrl: '',
+        hasLocalNote: false,
+        updatedAt: 1797400000000
+      }
+    ]
+  }
+
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-unlinked',
+        branch: 'scratch/experiment',
+        displayName: 'sandbox',
+        terminals: []
+      }
+    },
+    requests: {
+      'board.getSnapshot': () => enSnapshot,
+      'board.openFullView': () => {
+        openedBoard = true
+        return { opened: true }
+      },
+      'mission.moveColumn': (input: { missionKey: string; column: string }) => {
+        reopenedArgs = input
+        return { ok: true }
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.ok(view.find({ text: 'Open Full Mission Board' }))
+  assert.equal(view.find({ text: /[\u4e00-\u9fff]/ }), null)
+
+  await view.press({ text: 'Open Full Mission Board' })
+  assert.equal(openedBoard, true)
+
+  await view.select({ label: 'Sidebar mode' }, 'all')
+  await view.type({ label: 'Search missions' }, 'DEMO-309')
+  assert.ok(view.find({ text: 'DEMO-309' }))
+  assert.equal(view.find({ text: /[\u4e00-\u9fff]/ }), null)
+
+  await view.press({ text: 'Move to To Do' })
+  assert.deepEqual(reopenedArgs, { missionKey: 'DEMO-309', column: 'todo' })
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

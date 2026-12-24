@@ -3,6 +3,7 @@ import type { BoardSnapshot } from './protocol'
 
 const SAMPLE_SNAPSHOT: BoardSnapshot = {
   generatedAt: 1797400000000,
+  locale: 'en',
   defaultAgent: 'claude',
   availableAgents: ['claude', 'codex', 'antigravity'],
   missions: [
@@ -137,6 +138,7 @@ const SAMPLE_SNAPSHOT: BoardSnapshot = {
     jiraIssueCount: 1,
     localNoteCount: 1,
     notesDir: '/home/dev/.mission-board/notes',
+    hasFolderWorkspace: true,
     warnings: []
   }
 }
@@ -169,6 +171,35 @@ export default defineCheck({
         branch: 'feat/DEMO-101',
         displayName: 'DEMO-101',
         terminals: [{ id: 'pty-1', title: 'claude' }]
+      }
+    },
+    requests: {
+      'board.getSnapshot': () => SAMPLE_SNAPSHOT
+    }
+  },
+  populatedZh: {
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-1',
+        branch: 'feat/DEMO-101',
+        displayName: 'DEMO-101',
+        terminals: [{ id: 'pty-1', title: 'claude' }]
+      }
+    },
+    requests: {
+      'board.getSnapshot': () => ({
+        ...SAMPLE_SNAPSHOT,
+        locale: 'zh'
+      })
+    }
+  },
+  unlinkedEn: {
+    results: {
+      'workspace.readContext': {
+        workspaceId: 'ws-unlinked',
+        branch: 'scratch/local',
+        displayName: 'sandbox',
+        terminals: []
       }
     },
     requests: {

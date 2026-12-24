@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { t, type UiLocale } from './i18n.ts'
 import { buildPromptPreview } from './prompts.ts'
 import type {
   MissionNote,
@@ -261,7 +262,8 @@ export function clearNotesCache(): void {
 }
 
 export async function scanMissionNotes(
-  dirPath: string
+  dirPath: string,
+  locale: UiLocale = 'en'
 ): Promise<{ notes: MissionNote[]; warning?: string }> {
   const resolvedDir = path.resolve(dirPath)
   let entries: string[]
@@ -273,7 +275,10 @@ export async function scanMissionNotes(
       return { notes: [] }
     }
     const msg = err instanceof Error ? err.message : String(err)
-    return { notes: [], warning: `无法读取本地笔记目录 (${resolvedDir}): ${msg}` }
+    return {
+      notes: [],
+      warning: t(locale, 'worker.notesReadFailed', { dir: resolvedDir, error: msg })
+    }
   }
 
   const notes: MissionNote[] = []
@@ -317,18 +322,19 @@ export async function scanMissionNotes(
 
 export async function saveMissionNote(
   dirPath: string,
-  input: SaveMissionNoteInput
+  input: SaveMissionNoteInput,
+  locale: UiLocale = 'en'
 ): Promise<SaveMissionNoteResult> {
   const missionKey = input.missionKey.trim()
   const fileName = toSafeNoteFileName(missionKey)
   if (!missionKey || !fileName) {
-    return { ok: false, message: '无效的任务 Key，无法保存笔记' }
+    return { ok: false, message: t(locale, 'note.invalidKey') }
   }
 
   const resolvedDir = path.resolve(dirPath)
   const filePath = resolveSafeNotePath(resolvedDir, fileName)
   if (!filePath) {
-    return { ok: false, message: '笔记路径安全校验未通过' }
+    return { ok: false, message: t(locale, 'note.invalidPath') }
   }
 
   const docUrl = (input.docUrl ?? '').trim()
@@ -355,7 +361,7 @@ export async function saveMissionNote(
       filePath,
       deleted: del.deleted,
       note: null,
-      message: del.deleted ? '笔记内容已清空并移除空文件' : '笔记内容为空，未创建文件'
+      message: del.deleted ? t(locale, 'note.clearedDeleted') : t(locale, 'note.emptyNotCreated')
     }
   }
 
@@ -372,7 +378,7 @@ export async function saveMissionNote(
   try {
     const existing = await fs.lstat(filePath)
     if (existing.isSymbolicLink() || !existing.isFile()) {
-      return { ok: false, filePath, message: '目标笔记路径不是普通文件，已拒绝写入' }
+      return { ok: false, filePath, message: t(locale, 'note.notRegularFile') }
     }
   } catch (err) {
     const code = (err as NodeJS.ErrnoException | null)?.code
@@ -380,7 +386,9 @@ export async function saveMissionNote(
       return {
         ok: false,
         filePath,
-        message: `无法检查目标笔记文件: ${err instanceof Error ? err.message : String(err)}`
+        message: t(locale, 'note.statFailed', {
+          error: err instanceof Error ? err.message : String(err)
+        })
       }
     }
   }
@@ -402,7 +410,7 @@ export async function saveMissionNote(
     filePath,
     deleted: false,
     note,
-    message: '本地笔记已保存'
+    message: t(locale, 'note.saved')
   }
 }
 
@@ -410,18 +418,19 @@ export async function ensureMissionNoteFile(
   dirPath: string,
   missionKey: string,
   createIfMissing: boolean,
-  title?: string
+  title?: string,
+  locale: UiLocale = 'en'
 ): Promise<{ ok: boolean; exists: boolean; filePath?: string; message?: string }> {
   const cleanKey = missionKey.trim()
   const fileName = toSafeNoteFileName(cleanKey)
   if (!cleanKey || !fileName) {
-    return { ok: false, exists: false, message: '无效的任务 Key' }
+    return { ok: false, exists: false, message: t(locale, 'note.invalidKey') }
   }
 
   const resolvedDir = path.resolve(dirPath)
   const filePath = resolveSafeNotePath(resolvedDir, fileName)
   if (!filePath) {
-    return { ok: false, exists: false, message: '笔记路径安全校验未通过' }
+    return { ok: false, exists: false, message: t(locale, 'note.invalidPath') }
   }
 
   try {
@@ -429,10 +438,10 @@ export async function ensureMissionNoteFile(
     if (stat.isFile() && !stat.isSymbolicLink()) {
       return { ok: true, exists: true, filePath }
     }
-    return { ok: false, exists: false, message: '目标笔记路径不是普通文件' }
+    return { ok: false, exists: false, message: t(locale, 'note.notRegularFile') }
   } catch {
     if (!createIfMissing) {
-      return { ok: false, exists: false, filePath, message: '该任务尚未创建本地笔记文件' }
+      return { ok: false, exists: false, filePath, message: t(locale, 'note.missingFile') }
     }
   }
 

@@ -1,3 +1,4 @@
+import { t, type UiLocale } from './i18n.ts'
 import { extractJiraKey } from './jira.ts'
 import type {
   BoardDiagnostics,
@@ -27,6 +28,7 @@ export interface AggregatorInput {
   metas: Record<string, MissionMeta>
   conventions: RepoConvention[]
   showMainWorktrees: boolean
+  locale?: UiLocale
   defaultAgent?: string
   availableAgents?: string[]
   diagnostics: BoardDiagnostics
@@ -140,6 +142,7 @@ export function resolveColumn(params: {
   jira?: JiraIssueSummary
   worktrees: MissionWorktree[]
   agents: MissionAgent[]
+  locale?: UiLocale
 }): {
   column: MissionColumnId
   isZombie: boolean
@@ -149,6 +152,7 @@ export function resolveColumn(params: {
   hasDirtyWorktree: boolean
 } {
   const { meta, jira, worktrees, agents } = params
+  const locale: UiLocale = params.locale ?? 'en'
   const featureWorktrees = worktrees.filter((w) => !w.isMainWorktree)
   const issueStatus = jira?.statusName ?? ''
   const issueCategory = jira?.statusCategoryKey ?? ''
@@ -183,18 +187,21 @@ export function resolveColumn(params: {
 
   const buildCleanupReason = (originLabel: string): string => {
     if (hasDirtyWorktree) {
-      return `${originLabel} · 注意：仍有未提交改动，清理前请先核对`
+      return t(locale, 'cleanup.reason.dirty', { origin: originLabel })
     }
     if (allWorktreesMerged && !hasUnpushedWorktree) {
-      return `${originLabel} · 已合入主分支且工作区干净，可安全清理`
+      return t(locale, 'cleanup.reason.mergedClean', { origin: originLabel })
     }
     if (anyMergedToDevelopOnly) {
-      return `${originLabel} · 仅合入 develop，尚未合入主分支（不可清理）`
+      return t(locale, 'cleanup.reason.developOnly', { origin: originLabel })
     }
     if (checkedFeatureWts.length > 0 && !allWorktreesMerged) {
-      return `${originLabel} · 注意：分支尚未合入主分支，不可直接清理`
+      return t(locale, 'cleanup.reason.unmerged', { origin: originLabel })
     }
-    return `${originLabel} · 残留 ${featureWorktrees.length} 个工作区待核对`
+    return t(locale, 'cleanup.reason.remaining', {
+      origin: originLabel,
+      count: featureWorktrees.length
+    })
   }
 
   const makeResult = (column: MissionColumnId, isZombie = false, zombieReason = '') => ({
@@ -206,23 +213,27 @@ export function resolveColumn(params: {
     hasDirtyWorktree
   })
 
-  // 1) Explicit "标记已上线" in Mission Board always routes remaining worktrees to cleanup
+  // 1) Explicit "Mark Shipped" in Mission Board always routes remaining worktrees to cleanup
   if (featureWorktrees.length > 0 && shippedMarked) {
-    return makeResult('cleanup', true, buildCleanupReason('已标记上线'))
+    return makeResult('cleanup', true, buildCleanupReason(t(locale, 'cleanup.origin.shipped')))
   }
 
-  // 2) Explicit manual action in Mission Board ("挂起等待" or manual drag/column switch)
+  // 2) Explicit manual action in Mission Board (parked or manual drag/column switch)
   //    always overrides external Jira status so user drags never snap back.
   if (meta?.columnOverride) {
     if (meta.columnOverride === 'cleanup' && featureWorktrees.length > 0) {
-      return makeResult('cleanup', true, buildCleanupReason('手动移入待清理'))
+      return makeResult('cleanup', true, buildCleanupReason(t(locale, 'cleanup.origin.manual')))
     }
     return makeResult(meta.columnOverride)
   }
 
   // 3) Abandoned / cancelled Jira with remaining feature worktrees -> cleanup radar
   if (featureWorktrees.length > 0 && isJiraAbandoned) {
-    return makeResult('cleanup', true, buildCleanupReason(`Jira「${issueStatus}」`))
+    return makeResult(
+      'cleanup',
+      true,
+      buildCleanupReason(t(locale, 'cleanup.origin.jira', { status: issueStatus }))
+    )
   }
 
   // 4) Done/Released Jira (often closed early while one repo's work is still in progress):
@@ -235,7 +246,11 @@ export function resolveColumn(params: {
     const workShippedByGit = allWorktreesMerged && !hasDirtyWorktree && !hasUnpushedWorktree
     const noGitEvidence = checkedFeatureWts.length === 0
     if (workShippedByGit || noGitEvidence) {
-      return makeResult('cleanup', true, buildCleanupReason(`Jira「${issueStatus || 'Done'}」`))
+      return makeResult(
+        'cleanup',
+        true,
+        buildCleanupReason(t(locale, 'cleanup.origin.jira', { status: issueStatus || 'Done' }))
+      )
     }
     if (
       worktrees.some((w) => TESTING_WORKSPACE_STATUSES.has(w.workspaceStatus)) ||
@@ -259,7 +274,7 @@ export function resolveColumn(params: {
     featureWorktrees.length > 0 &&
     featureWorktrees.every((w) => DONE_WORKSPACE_STATUSES.has(w.workspaceStatus))
   ) {
-    return makeResult('cleanup', true, buildCleanupReason('工作区已标记完成'))
+    return makeResult('cleanup', true, buildCleanupReason(t(locale, 'cleanup.origin.completed')))
   }
 
   // 7) Live worktrees, active/waiting agents, or Jira indeterminate/in-progress -> doing
@@ -283,37 +298,49 @@ export function resolveColumn(params: {
   return makeResult('doing')
 }
 
-export function buildResumePrompt(card: MissionCard, extraNote?: string): string {
+export function buildResumePrompt(
+  card: MissionCard,
+  extraNote?: string,
+  locale: UiLocale = 'en'
+): string {
   const lines: string[] = [
-    `【任务唤醒：${card.key}】${card.title}`,
+    t(locale, 'prompt.resume.header', { key: card.key, title: card.title }),
     '',
-    '⚠️ 唤醒铁律（先核对现况，不盲信旧快照）：',
-    '1. 先检查当前关联仓库的 git 分支、未提交改动与最新 commit。',
-    '2. 若之前存在 Mock 或等待依赖接口，先核对最新接口契约与代码现况，再决定继续修改。',
+    t(locale, 'prompt.resume.rulesTitle'),
+    t(locale, 'prompt.resume.rule1'),
+    t(locale, 'prompt.resume.rule2'),
     ''
   ]
   if (card.worktrees.length > 0) {
-    lines.push('关联工作区：')
+    lines.push(t(locale, 'prompt.resume.worktrees'))
     for (const wt of card.worktrees) {
       lines.push(`- ${wt.repoName} | branch: ${wt.branch} | path: ${wt.path}`)
     }
     lines.push('')
   }
   if (card.handoff) {
-    lines.push('上次挂起断点：')
-    if (card.handoff.summary) lines.push(`- 做到哪：${card.handoff.summary}`)
-    if (card.handoff.blockedBy) lines.push(`- 曾卡在：${card.handoff.blockedBy}`)
-    if (card.handoff.mocked) lines.push(`- 当时 Mock：${card.handoff.mocked}`)
-    if (card.handoff.nextStep) lines.push(`- 下一步：${card.handoff.nextStep}`)
+    lines.push(t(locale, 'prompt.resume.handoffTitle'))
+    if (card.handoff.summary) {
+      lines.push(t(locale, 'prompt.resume.summary', { value: card.handoff.summary }))
+    }
+    if (card.handoff.blockedBy) {
+      lines.push(t(locale, 'prompt.resume.blockedBy', { value: card.handoff.blockedBy }))
+    }
+    if (card.handoff.mocked) {
+      lines.push(t(locale, 'prompt.resume.mocked', { value: card.handoff.mocked }))
+    }
+    if (card.handoff.nextStep) {
+      lines.push(t(locale, 'prompt.resume.nextStep', { value: card.handoff.nextStep }))
+    }
     lines.push('')
   }
   if (card.notes) {
-    lines.push('本地任务笔记摘录：')
+    lines.push(t(locale, 'prompt.resume.notesExcerpt'))
     lines.push(card.notes.slice(0, 500))
     lines.push('')
   }
   if (extraNote?.trim()) {
-    lines.push(`本次补充指令：${extraNote.trim()}`)
+    lines.push(t(locale, 'prompt.resume.extraNote', { value: extraNote.trim() }))
   }
   return lines.join('\n').trim()
 }
@@ -330,6 +357,7 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
     conventions,
     showMainWorktrees
   } = input
+  const locale: UiLocale = input.locale ?? 'en'
 
   // Index manual worktree->mission assignments
   const worktreeToMetaKey = new Map<string, string>()
@@ -519,7 +547,8 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
       meta,
       jira,
       worktrees: wts,
-      agents: cardAgents
+      agents: cardAgents,
+      locale
     })
 
     // Synthesize handoff from stored meta or worktree comment/HANDOFF.md
@@ -570,7 +599,7 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
       cardAgents.find((a) => a.lastMessage.trim().length > 0)?.lastMessage
     const latestProgress =
       handoff?.blockedBy
-        ? `等：${handoff.blockedBy}${handoff.summary ? ` · ${handoff.summary}` : ''}`
+        ? `${t(locale, 'worker.waitingPrefix', { reason: handoff.blockedBy })}${handoff.summary ? ` · ${handoff.summary}` : ''}`
         : handoff?.summary ||
           latestAgentMsg ||
           wts.find((w) => w.comment)?.comment ||
@@ -707,7 +736,7 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
     closedRefs.push({
       key,
       summary: issue.title,
-      status: closed ? issue.statusName : '已标记上线',
+      status: closed ? issue.statusName : t(locale, 'worker.shippedStatus'),
       statusCategoryKey: issue.statusCategoryKey,
       priority: issue.priority,
       jiraUrl: issue.url,
@@ -725,7 +754,7 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
     closedRefs.push({
       key: meta.key,
       summary: meta.title || meta.key,
-      status: '已标记上线',
+      status: t(locale, 'worker.shippedStatus'),
       statusCategoryKey: 'done',
       priority: '',
       jiraUrl: '',
@@ -746,6 +775,7 @@ export function aggregateBoard(input: AggregatorInput): BoardSnapshot {
 
   return {
     generatedAt: Date.now(),
+    locale,
     defaultAgent,
     availableAgents,
     missions,
