@@ -1,0 +1,157 @@
+{
+  "manifestVersion": 2,
+  "id": "mission-board",
+  "name": "Mission Board",
+  "version": "0.1.0",
+  "description": "Full-width mission board and multi-repo worktree lifecycle manager for Orca: native Jira sync, editable local Markdown notes & prompts, agent session tracking, and park/resume handoffs.",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "mission-sidebar",
+        "title": "Mission Board",
+        "icon": "layers",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "mission-board-editor",
+        "title": "Mission Board",
+        "extensions": [
+          ".mission-board"
+        ],
+        "entry": "src/board.ts",
+        "priority": "default",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "new-mission-board",
+        "title": "Mission Board",
+        "extension": ".mission-board"
+      }
+    ],
+    "commands": [
+      {
+        "id": "missionBoard.open",
+        "title": "Open Mission Board"
+      },
+      {
+        "id": "missionBoard.refresh",
+        "title": "Refresh Mission Board"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "missionBoard.open",
+        "key": "Mod+Shift+B"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "mission-board-status",
+        "text": "Mission Board",
+        "icon": "layers",
+        "tone": "accent",
+        "tooltip": "Open Mission Board (Mod+Shift+B)",
+        "alignment": "left",
+        "command": "missionBoard.open"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.created"
+      },
+      {
+        "on": "workspace.removed"
+      },
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "jiraEnabled",
+        "title": "Enable Jira Sync",
+        "description": "Sync Jira issues through Orca's built-in Jira integration (this plugin stores no Jira credentials). Disable for local-only mode.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "jiraJql",
+        "title": "Jira JQL Query",
+        "description": "JQL query used to load Jira issues via Orca CLI. Customize to include team-specific custom fields or a different time range.",
+        "type": "string",
+        "default": "assignee = currentUser() AND (statusCategory != Done OR updated >= -60d) ORDER BY updated DESC"
+      },
+      {
+        "key": "notesDir",
+        "title": "Local Notes Directory",
+        "description": "Directory for per-mission Markdown notes and reusable prompt blocks. Leave empty to use ~/.mission-board/notes.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "boardWorkspaceName",
+        "title": "Board Host Folder Workspace",
+        "description": "Optional non-Git folder workspace name used to host the full-width .mission-board tab. Leave empty to auto-select the first local folder workspace.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "defaultAgent",
+        "title": "Default Agent",
+        "description": "Preferred agent ID for quick launch and prompt dispatch (e.g. claude, codex, antigravity). Leave empty to auto-detect Orca's default installed agent.",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "showMainWorktrees",
+        "title": "Show Idle Main Worktrees",
+        "description": "Include idle main/default branch workspaces on the board. When off, only feature worktrees and main workspaces with active agents are shown.",
+        "type": "boolean",
+        "default": false
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "workspace:create"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "history:read"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}
