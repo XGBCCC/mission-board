@@ -12,7 +12,7 @@ Mission Board brings your Jira issues, custom local missions, cross-repo Git wor
 
 - **Full-Width 5-Column Mission Board**: Opens as a `.mission-board` custom editor tab (`To Do / In Progress / Waiting / Parked / Review / QA / Cleanup`), paired with a compact **Mission Board** right-sidebar panel for quick lookup, workspace switching, and prompt dispatch. Dragging a card to another column pins its column override so Jira sync will not snap it back.
 - **Native Bilingual UI (`en` + `zh`)**: Automatically follows your system locale (`language: auto`) or lets you force `English` or `简体中文` across the full-width board, sidebar panel, status bar, cleanup guards, and generated agent context/resume prompts.
-- **Zero-Friction Full-Width Board Host Setup**: Opening the full-width board works out of the box—if Orca does not yet have a local folder workspace to host `.mission-board`, Mission Board automatically creates `~/.mission-board` and registers it via `orca repo add --kind folder`.
+- **Zero-Friction Full-Width Board Host Setup**: Opening the full-width board works out of the box—Mission Board automatically creates and registers a dedicated `~/.mission-board` folder workspace via `orca repo add --kind folder` to host `.mission-board`, without touching your Git repositories or unrelated local folder workspaces.
 - **In-Board Onboarding & Help (`?`)**: Includes a dismissible 3-step Quick-Start banner for first-time setup, a helpful clickable `Jira not connected` indicator, and a lightweight `?` Shortcuts & Guide modal (`Mod+Shift+B`, `Cmd/Ctrl+S`, `/`, `r`, `1–4`, `Esc`).
 - **Orca-Native Jira Sync (Zero Stored Tokens)**: Reads issues via Orca's built-in Jira integration (`orca jira`). Supports custom JQL, on-demand issue fetch for active worktree keys, automatic column routing via Jira `status.categoryKey`, and graceful offline/local-only fallback when Jira is disabled or disconnected.
 - **Multi-Repo Worktree Orchestration & Repo Conventions Auto-Fill**: Groups worktrees across repositories by Jira key or Custom Mission key. Open **Repo Conventions** and click **Fill from Orca Repos** to populate base branches and branch naming templates (`{KEY}`, `{key}`, `{slug}`), then create standardized worktrees with optional agent auto-launch.
@@ -45,7 +45,7 @@ orca plugin dev load . --json
 
 1. **Open the Full-Width Board**:
    - Click **Mission Board** in the bottom-left status bar, press `Cmd+Shift+B` (macOS) / `Ctrl+Shift+B` (Windows/Linux), or run **Open Mission Board** from the Command Palette.
-   - If you do not already have a non-Git folder workspace in Orca, Mission Board automatically creates and registers `~/.mission-board` to host the `.mission-board` tab.
+   - Mission Board automatically creates and registers a dedicated `~/.mission-board` folder workspace to host the `.mission-board` tab (without touching your existing folder or Git workspaces).
 2. **Choose Jira Sync or Local-Only Mode**:
    - **With Jira**: Connect your Jira account inside Orca (`orca jira connection --json` reports `"connected": true`). No separate API token is stored in this plugin.
    - **Local-only (No Jira)**: Turn off **Enable Jira Sync** (`jiraEnabled: false`) in plugin settings and click **+ New Mission** to track custom multi-repo missions locally.
@@ -65,7 +65,7 @@ Configure under Orca Plugin Settings for **Mission Board**:
 | `jiraEnabled` | `boolean` | `true` | Sync Jira issues via Orca's built-in Jira integration (no credentials stored in this plugin). Disable for local-only mode. |
 | `jiraJql` | `string` | `assignee = currentUser() AND (statusCategory != Done OR updated >= -60d) ORDER BY updated DESC` | JQL query executed via `orca jira search`. Customize for team-specific fields, project filters, or time windows. |
 | `notesDir` | `string` | `""` | Directory for per-mission Markdown notes and reusable prompt blocks. Empty defaults to `~/.mission-board/notes`. |
-| `boardWorkspaceName` | `string` | `""` | Optional non-Git folder workspace name used to host the `.mission-board` tab. Empty auto-selects the first local folder workspace (or auto-registers `~/.mission-board`). |
+| `boardWorkspaceName` | `string` | `""` | Optional non-Git folder workspace name used to host the `.mission-board` tab. Empty uses the dedicated `~/.mission-board` folder workspace (auto-created and registered). |
 | `defaultAgent` | `string` | `""` | Preferred agent ID (e.g. `claude`, `codex`, `antigravity`). Empty auto-detects Orca's default installed agent. |
 | `showMainWorktrees` | `boolean` | `false` | Show idle main/default branch workspaces. When off, only feature worktrees and main workspaces with active agents are displayed. |
 
@@ -147,9 +147,9 @@ Click any Git badge (`Unmerged`, `Merged to develop`, `Uncommitted`, `Unpushed`)
 ### How does the full-width board host workspace work, and when should I set `boardWorkspaceName`?
 
 Full-width `.mission-board` custom editor tabs are hosted inside a non-Git Orca folder workspace:
-- **Automatic default**: If `boardWorkspaceName` is empty, Mission Board selects your first local folder workspace. If you have none yet, it automatically creates `~/.mission-board` and registers it via `orca repo add --path ~/.mission-board --kind folder --json`.
+- **Dedicated default**: If `boardWorkspaceName` is empty, Mission Board always uses its dedicated `~/.mission-board` folder workspace (creating and registering it via `orca repo add --path ~/.mission-board --kind folder --json` on first open), so it never hijacks or writes files into your other local folder workspaces.
 - **Custom host folder**: Set `boardWorkspaceName` to the exact name of an existing Orca folder workspace if you prefer to keep the `Mission Board.mission-board` tab inside a specific workspace.
-- **CLI unavailable fallback**: If `orca` CLI is not on `PATH` when auto-registering `~/.mission-board`, add any local folder workspace manually in Orca (or use the Mission Board right-sidebar panel directly).
+- **CLI unavailable fallback**: If `orca` CLI is not on `PATH` when auto-registering `~/.mission-board`, add `~/.mission-board` manually as a local folder workspace in Orca, set `boardWorkspaceName`, or use the Mission Board right-sidebar panel directly.
 
 ## Security & Permissions
 

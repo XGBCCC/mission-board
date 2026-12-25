@@ -12,7 +12,7 @@ Mission Board 将你的 Jira 任务、本地自定义任务、跨仓库 Git Work
 
 - **全宽 5 列任务看板**：以 `.mission-board` 自定义编辑器标签页打开（`待开发 / 开发中 / 等后端 / 挂起 / 联调 / 测试中 / 待清理`），并配合右侧 **Mission Board** 侧边栏快速筛选、切仓与派发 Prompt。拖拽卡片到其他列会固定手动列覆盖，后续 Jira 同步不会将其弹回原列。
 - **原生中英双语界面（`en` + `zh`）**：通过 `language` 设置自动跟随系统语言（`auto`），或手动锁定为 `English` / `简体中文`，完整覆盖全宽看板、侧边栏、状态栏、安全清理守卫提示以及 Agent 上下文/唤醒 Prompt。
-- **零摩擦全宽看板宿主自动初始化**：开箱即用——如果当前 Orca 中尚未添加本地文件夹工作区用于承载 `.mission-board` 标签页，插件会自动创建 `~/.mission-board` 并通过 `orca repo add --kind folder` 完成注册，一键直达全宽看板。
+- **零摩擦全宽看板宿主自动初始化**：开箱即用——插件默认自动创建并注册专用的 `~/.mission-board` 文件夹工作区（通过 `orca repo add --kind folder`）来承载 `.mission-board` 标签页，不污染 Git 仓库，也不侵占你已有的其他普通文件夹工作区。
 - **非侵入式新手引导与 `?` 快捷键弹窗**：内置可一键永久关闭的 3 步快速上手引导条、可点击提示的「Jira 未连接」状态指示器，以及顶部 `?` 快捷键与使用说明弹窗（`Mod+Shift+B`、`Cmd/Ctrl+S`、`/`、`r`、`1–4`、`Esc`）。
 - **Orca 原生 Jira 同步（零凭证存储）**：直接复用 Orca 内置的 Jira 连接（`orca jira`），无需在插件内配置或保存任何 API Token。支持自定义 JQL、按活跃工作区 Key 按需拉取、依据 Jira `status.categoryKey` 自动分列，并在未连接或关闭 Jira 时平滑降级为纯本地模式。
 - **多仓 Worktree 编排与仓库规范一键填充**：按 Jira Key 或自定义任务 Key 自动聚合跨仓库 Worktree。在 **仓库规范** 弹窗中点击 **从 Orca 仓库一键填充**，即可为已有 Git 仓库自动生成基准分支与分支命名模板（支持 `{KEY}`、`{key}`、`{slug}`），创建 Worktree 时支持自动启动 Agent。
@@ -45,7 +45,7 @@ orca plugin dev load . --json
 
 1. **打开全宽看板**：
    - 点击左下角状态栏的 **Mission Board**、按下 `Cmd+Shift+B`（macOS）/ `Ctrl+Shift+B`（Windows/Linux），或在命令面板执行 **Open Mission Board**。
-   - 若 Orca 中尚无本地非 Git 文件夹工作区，插件会自动创建并注册 `~/.mission-board` 作为 `.mission-board` 标签页宿主。
+   - 插件会自动创建并注册专用的 `~/.mission-board` 文件夹工作区作为 `.mission-board` 标签页宿主（不会改写你已有的其他普通文件夹或 Git 工作区）。
 2. **选择 Jira 同步或纯本地模式**：
    - **连接 Jira**：在 Orca 设置中登录 Jira（确保 `orca jira connection --json` 返回 `"connected": true`），插件不保存任何 Jira 凭证。
    - **纯本地模式（无需 Jira）**：在插件设置中关闭 **Enable Jira Sync**（`jiraEnabled: false`），点击 **+ 新建任务** 即可管理本地多仓自定义任务。
@@ -65,7 +65,7 @@ orca plugin dev load . --json
 | `jiraEnabled` | `boolean` | `true` | 通过 Orca 内置 Jira 集成同步任务（本插件不存储 Jira 凭证）。关闭后进入纯本地模式。 |
 | `jiraJql` | `string` | `assignee = currentUser() AND (statusCategory != Done OR updated >= -60d) ORDER BY updated DESC` | 通过 `orca jira search` 执行的 JQL 查询语句，可按团队自定义字段或时间范围调整。 |
 | `notesDir` | `string` | `""` | 存放各任务 Markdown 笔记与可复用 Prompt 块的目录。留空默认使用 `~/.mission-board/notes`。 |
-| `boardWorkspaceName` | `string` | `""` | 可选，用于承载 `.mission-board` 全宽标签页的非 Git 文件夹工作区名称。留空则自动选择首个本地文件夹工作区（或自动注册 `~/.mission-board`）。 |
+| `boardWorkspaceName` | `string` | `""` | 可选，用于承载 `.mission-board` 全宽标签页的非 Git 文件夹工作区名称。留空则默认使用专用的 `~/.mission-board` 文件夹工作区（首次打开自动创建并注册）。 |
 | `defaultAgent` | `string` | `""` | 快捷启动与派发 Prompt 时优先使用的 Agent ID（如 `claude`、`codex`、`antigravity`）。留空则自动检测 Orca 默认已安装 Agent。 |
 | `showMainWorktrees` | `boolean` | `false` | 是否在看板展示空闲的主分支工作区。关闭时仅显示 feature 工作区以及存在活跃 Agent 的主工作区。 |
 
@@ -147,9 +147,9 @@ Mission Board 不保存任何 Jira 账号密码或 Token，完全复用 Orca 自
 ### 全宽看板的宿主工作区是如何工作的？什么时候需要配置 `boardWorkspaceName`？
 
 全宽 `.mission-board` 标签页需要依托于 Orca 中的一个非 Git 文件夹工作区：
-- **默认自动初始化**：`boardWorkspaceName` 留空时，插件优先选择你已有的首个本地文件夹工作区；若一个都没有，会自动创建 `~/.mission-board` 并调用 `orca repo add --path ~/.mission-board --kind folder --json` 注册。
+- **默认专用宿主**：`boardWorkspaceName` 留空时，插件始终使用专用的 `~/.mission-board` 文件夹工作区（首次打开自动创建并调用 `orca repo add --path ~/.mission-board --kind folder --json` 注册），绝不侵占你已有的其他普通文件夹工作区。
 - **手动指定宿主**：如果你希望把 `Mission Board.mission-board` 放在某个指定的文件夹工作区内，将 `boardWorkspaceName` 设为该工作区名称即可。
-- **CLI 不可用降级**：若 `orca` CLI 未加入 `PATH` 导致自动注册失败，可直接在 Orca 中手动添加一个本地文件夹工作区，或先使用右侧边栏面板。
+- **CLI 不可用降级**：若 `orca` CLI 未加入 `PATH` 导致自动注册失败，可在 Orca 中手动添加 `~/.mission-board` 为本地文件夹工作区、配置 `boardWorkspaceName`，或先使用右侧边栏面板。
 
 ## 安全与最小权限设计
 

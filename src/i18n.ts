@@ -394,9 +394,11 @@ const EN_MESSAGES = {
     'Jira JQL query failed. Check your jiraJql setting or Orca Jira connection.',
   'worker.notesReadFailed': 'Unable to read local notes directory ({dir}): {error}',
   'worker.noFolderWorkspace':
-    'No local folder workspace found to host the full-width board. Add a local folder workspace in Orca or use the sidebar view.',
+    'Could not find the dedicated ~/.mission-board folder workspace to host the full-width board. Add ~/.mission-board as a local folder workspace in Orca, configure boardWorkspaceName, or use the sidebar view.',
+  'worker.configuredFolderNotFound':
+    'Configured boardWorkspaceName "{name}" was not found among local folder workspaces in Orca. Add that folder workspace in Orca or clear boardWorkspaceName to use ~/.mission-board.',
   'worker.folderBootstrapFailed':
-    'Could not auto-register ~/.mission-board as an Orca folder workspace ({error}). Add a local folder workspace in Orca or configure boardWorkspaceName in settings.',
+    'Could not auto-register ~/.mission-board as an Orca folder workspace ({error}). Add ~/.mission-board manually in Orca or configure boardWorkspaceName in settings.',
   'worker.sessionTitleFallback': '{agent} session',
   'worker.terminalSessionFallback': '{agent} terminal session',
   'worker.historySessionFallback': '{agent} history session',
@@ -774,9 +776,11 @@ const ZH_MESSAGES: Record<MessageKey, string> = {
   'worker.jiraQueryFailed': 'Jira JQL 查询失败，请检查 jiraJql 配置或 Orca Jira 连接状态',
   'worker.notesReadFailed': '无法读取本地笔记目录 ({dir}): {error}',
   'worker.noFolderWorkspace':
-    '未找到本地 Folder 工作区，请先在 Orca 中添加一个本地文件夹工作区用于承载全宽看板，或在右侧面板中使用紧凑视图。',
+    '未找到专用的 ~/.mission-board 文件夹工作区用于承载全宽看板。请在 Orca 中添加 ~/.mission-board 作为本地文件夹工作区、配置 boardWorkspaceName，或使用右侧边栏紧凑视图。',
+  'worker.configuredFolderNotFound':
+    '未在 Orca 本地文件夹工作区中找到已配置的 boardWorkspaceName「{name}」。请先在 Orca 中添加该文件夹工作区，或清空 boardWorkspaceName 以使用默认的 ~/.mission-board。',
   'worker.folderBootstrapFailed':
-    '自动注册 ~/.mission-board 为 Orca 文件夹工作区失败（{error}）。请手动添加本地文件夹工作区或在设置中指定 boardWorkspaceName。',
+    '自动注册 ~/.mission-board 为 Orca 文件夹工作区失败（{error}）。请手动在 Orca 中添加 ~/.mission-board，或在设置中指定 boardWorkspaceName。',
   'worker.sessionTitleFallback': '{agent} 会话',
   'worker.terminalSessionFallback': '{agent} 终端会话',
   'worker.historySessionFallback': '{agent} 历史会话',

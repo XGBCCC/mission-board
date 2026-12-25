@@ -2070,7 +2070,10 @@ console.log(JSON.stringify({ ok: true, result: {} }))
   process.env.HOME = fakeHome
 
   try {
-    // 1) Success path: workspace.list initially has no folder workspace, CLI adds ~/.mission-board, second query returns it
+    // 1) Success path: even when unrelated user folder workspaces exist (e.g. "empty"),
+    //    default mode does NOT hijack them; it bootstraps dedicated ~/.mission-board via CLI
+    const unrelatedFolderDir = path.join(tmpDir, 'empty')
+    await fs.mkdir(unrelatedFolderDir, { recursive: true })
     await fs.writeFile(modePath, 'ok', 'utf8')
     await fs.writeFile(cliLogPath, '', 'utf8')
     const cliLogExistsRepoAdd = async () => {
@@ -2089,9 +2092,32 @@ console.log(JSON.stringify({ ok: true, result: {} }))
       },
       results: {
         'workspace.list': async () => {
+          const base = [
+            {
+              id: 'wt-only-1',
+              kind: 'worktree',
+              name: 'main',
+              project: 'web-app',
+              projectId: 'p1',
+              path: path.join(tmpDir, 'web-app'),
+              branch: 'main',
+              hostId: 'local'
+            },
+            {
+              id: 'ws-unrelated-empty',
+              kind: 'folder',
+              name: 'empty',
+              project: 'empty',
+              projectId: 'p-empty',
+              path: unrelatedFolderDir,
+              branch: null,
+              hostId: 'local'
+            }
+          ]
           if (await cliLogExistsRepoAdd()) {
             return {
               workspaces: [
+                ...base,
                 {
                   id: 'ws-mission-board-folder',
                   kind: 'folder',
@@ -2107,18 +2133,7 @@ console.log(JSON.stringify({ ok: true, result: {} }))
             }
           }
           return {
-            workspaces: [
-              {
-                id: 'wt-only-1',
-                kind: 'worktree',
-                name: 'main',
-                project: 'web-app',
-                projectId: 'p1',
-                path: path.join(tmpDir, 'web-app'),
-                branch: 'main',
-                hostId: 'local'
-              }
-            ],
+            workspaces: base,
             truncated: false
           }
         },
@@ -2135,8 +2150,10 @@ console.log(JSON.stringify({ ok: true, result: {} }))
     const openRes = await workerOk.request('board.openFullView', {})
     assert.equal(openRes.opened, true)
 
-    // Verify ~/.mission-board directory and Mission Board.mission-board file were created
+    // Verify ~/.mission-board directory and Mission Board.mission-board file were created,
+    // while unrelated folder workspace was never polluted
     await fs.access(path.join(expectedBoardDir, 'Mission Board.mission-board'))
+    await assert.rejects(fs.access(path.join(unrelatedFolderDir, 'Mission Board.mission-board')))
 
     // Verify `orca repo add --path <dir> --kind folder --json` was invoked
     const cliLines: string[][] = String(await fs.readFile(cliLogPath, 'utf8'))
@@ -2163,6 +2180,92 @@ console.log(JSON.stringify({ ok: true, result: {} }))
     ])
     assert.equal(hostDynamic.callsOf('notifications.show').length, 0)
     await workerOk.deactivate()
+
+    // 1b) Explicit boardWorkspaceName honors the configured folder workspace and rejects missing ones without hijacking
+    await fs.writeFile(cliLogPath, '', 'utf8')
+    const hostConfigured = mockHost({
+      settings: {
+        language: 'en',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir: path.join(tmpDir, 'notes'),
+        boardWorkspaceName: 'empty',
+        defaultAgent: '',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-unrelated-empty',
+              kind: 'folder',
+              name: 'empty',
+              project: 'empty',
+              projectId: 'p-empty',
+              path: unrelatedFolderDir,
+              branch: null,
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'workspace.open': { opened: true },
+        'editor.open': { opened: true },
+        'notifications.show': { ok: true }
+      }
+    })
+    const workerConfigured = await mountWorker(main, { host: hostConfigured })
+    const configuredRes = await workerConfigured.request('board.openFullView', {})
+    assert.equal(configuredRes.opened, true)
+    assert.deepEqual(hostConfigured.callsOf('workspace.open'), [
+      { workspaceId: 'ws-unrelated-empty' }
+    ])
+    assert.equal(await cliLogExistsRepoAdd(), false)
+    await workerConfigured.deactivate()
+
+    const hostMissingConfigured = mockHost({
+      settings: {
+        language: 'zh',
+        jiraEnabled: false,
+        jiraJql: '',
+        notesDir: path.join(tmpDir, 'notes'),
+        boardWorkspaceName: 'non-existent-folder',
+        defaultAgent: '',
+        showMainWorktrees: false
+      },
+      results: {
+        'workspace.list': {
+          workspaces: [
+            {
+              id: 'ws-unrelated-empty',
+              kind: 'folder',
+              name: 'empty',
+              project: 'empty',
+              projectId: 'p-empty',
+              path: unrelatedFolderDir,
+              branch: null,
+              hostId: 'local'
+            }
+          ],
+          truncated: false
+        },
+        'project.list': { projects: [], truncated: false },
+        'agent.listSessions': { sessions: [], truncated: false },
+        'statusBar.update': { ok: true },
+        'notifications.show': { ok: true }
+      }
+    })
+    const workerMissingConfigured = await mountWorker(main, { host: hostMissingConfigured })
+    const missingRes = await workerMissingConfigured.request('board.openFullView', {})
+    assert.equal(missingRes.opened, false)
+    assert.ok(missingRes.message?.includes('non-existent-folder'))
+    assert.equal(hostMissingConfigured.callsOf('workspace.open').length, 0)
+    assert.equal(hostMissingConfigured.callsOf('notifications.show').length, 1)
+    assert.equal(await cliLogExistsRepoAdd(), false)
+    await workerMissingConfigured.deactivate()
 
     // 2) Graceful fallback path: CLI fails -> shows localized notification and returns opened: false
     await fs.writeFile(modePath, 'fail', 'utf8')

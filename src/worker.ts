@@ -1129,7 +1129,16 @@ function isLocalFolderWorkspace(w: { kind?: string; hostId?: string | null }): b
   return w.kind === 'folder' && (w.hostId === 'local' || w.hostId === null)
 }
 
-function pickBoardFolderWorkspace<
+async function resolveComparablePath(targetPath: string): Promise<string> {
+  const resolved = path.resolve(targetPath)
+  try {
+    return await fs.realpath(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+async function pickBoardFolderWorkspace<
   T extends {
     id: string
     path: string
@@ -1138,18 +1147,23 @@ function pickBoardFolderWorkspace<
     name?: string | null
     project?: string | null
   }
->(workspaces: readonly T[], preferredName: string, preferredPath?: string): T | undefined {
+>(
+  workspaces: readonly T[],
+  preferredName: string,
+  defaultBoardDir: string
+): Promise<T | undefined> {
   const localFolders = workspaces.filter((w) => isLocalFolderWorkspace(w))
-  if (preferredPath) {
-    const resolvedPreferred = path.resolve(preferredPath)
-    const byPath = localFolders.find((w) => w.path && path.resolve(w.path) === resolvedPreferred)
-    if (byPath) return byPath
-  }
   if (preferredName) {
-    const byName = localFolders.find((w) => w.name === preferredName || w.project === preferredName)
-    if (byName) return byName
+    return localFolders.find((w) => w.name === preferredName || w.project === preferredName)
   }
-  return localFolders[0]
+  const normalizedDefault = await resolveComparablePath(defaultBoardDir)
+  for (const w of localFolders) {
+    if (!w.path) continue
+    if ((await resolveComparablePath(w.path)) === normalizedDefault) {
+      return w
+    }
+  }
+  return undefined
 }
 
 async function resolveHostWorkspaceId(
@@ -1177,17 +1191,32 @@ async function openFullBoardView(
   const locale = await resolveEffectiveLocale(settings.language)
   const preferredName =
     typeof settings.boardWorkspaceName === 'string' ? settings.boardWorkspaceName.trim() : ''
+  const defaultBoardDir = path.join(os.homedir(), '.mission-board')
 
   const wsRes = await orca.host.call('workspace.list', {})
   const workspaces = wsRes.workspaces ?? []
 
-  // Prefer a local folder workspace so we never pollute any git repository
-  let target = pickBoardFolderWorkspace(workspaces, preferredName)
+  // Use the explicitly configured local folder workspace, or default to the dedicated ~/.mission-board folder
+  // so we never pollute Git repositories or hijack unrelated user folder workspaces.
+  let target = await pickBoardFolderWorkspace(workspaces, preferredName, defaultBoardDir)
   let bootstrapped = false
+
+  if (!target && preferredName) {
+    const msg = t(locale, 'worker.configuredFolderNotFound', { name: preferredName })
+    await orca.host
+      .call('notifications.show', {
+        title: t(locale, 'app.title'),
+        body: msg
+      })
+      .catch(() => {})
+    return {
+      opened: false,
+      message: msg
+    }
+  }
 
   if (!target) {
     // Zero-friction auto-setup: ensure ~/.mission-board exists and register it as an Orca folder workspace
-    const defaultBoardDir = path.join(os.homedir(), '.mission-board')
     let bootstrapError = ''
     try {
       await fs.mkdir(defaultBoardDir, { recursive: true })
@@ -1201,7 +1230,7 @@ async function openFullBoardView(
       )
       if (addRes !== null) {
         const refreshed = await orca.host.call('workspace.list', {}).catch(() => null)
-        target = pickBoardFolderWorkspace(refreshed?.workspaces ?? [], preferredName, defaultBoardDir)
+        target = await pickBoardFolderWorkspace(refreshed?.workspaces ?? [], '', defaultBoardDir)
         if (target) {
           bootstrapped = true
         }
