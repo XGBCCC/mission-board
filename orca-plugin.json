@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "mission-board",
   "name": "Mission Board",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Full-width mission board and multi-repo worktree lifecycle manager for Orca: native Jira sync, editable local Markdown notes & prompts, agent session tracking, and park/resume handoffs.",
   "engines": {
     "orca": ">=1.4.300"

@@ -4,6 +4,14 @@ All notable changes to **Mission Board for Orca** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-25
+
+### Fixed
+- **Dedicated `~/.mission-board` Host Workspace Isolation**:
+  - When `boardWorkspaceName` is empty (default), opening the full-width board now always targets the dedicated `~/.mission-board` local folder workspace (auto-created and registered via `orca repo add --path ~/.mission-board --kind folder`) instead of hijacking the user's first unrelated local folder workspace and writing `Mission Board.mission-board` into it.
+  - When `boardWorkspaceName` is explicitly configured, missing folder workspaces now report a clear localized error (`worker.configuredFolderNotFound`) rather than silently falling back to another workspace.
+  - Normalized folder path matching with `fs.realpath` so symlinked paths (e.g. macOS `/var` vs `/private/var`) match reliably.
+
 ## [0.2.1] - 2026-12-24
 
 ### Fixed
